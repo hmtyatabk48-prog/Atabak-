@@ -1,0 +1,192 @@
+package com.example
+
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.example.ui.screens.ConnectScreen
+import com.example.ui.screens.ExtractScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.ResultsTableScreen
+import com.example.ui.screens.SearchScreen
+import com.example.ui.theme.CoralPrimary
+import com.example.ui.theme.InstaCommentTheme
+import com.example.ui.viewmodel.MainViewModel
+import com.example.ui.viewmodel.UiEvent
+
+object AppRoutes {
+    const val ROUTE_HOME = "home"
+    const val ROUTE_EXTRACT = "extract"
+    const val ROUTE_RESULTS = "results"
+    const val ROUTE_SEARCH = "search"
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            InstaCommentTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background,
+                ) {
+                    InstaCommentRoot()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
+    val isSessionInitialized by viewModel.isSessionInitialized.collectAsStateWithLifecycle()
+    val account by viewModel.accountState.collectAsStateWithLifecycle()
+    val isVerifyingLogin by viewModel.isVerifyingLogin.collectAsStateWithLifecycle()
+    val loginError by viewModel.loginError.collectAsStateWithLifecycle()
+    val recentBatches by viewModel.recentBatches.collectAsStateWithLifecycle()
+    val extractState by viewModel.extractState.collectAsStateWithLifecycle()
+    val resultsState by viewModel.resultsState.collectAsStateWithLifecycle()
+    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+
+    if (!isSessionInitialized) {
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator(color = CoralPrimary)
+        }
+        return
+    }
+
+    val activeAccount = account
+    if (activeAccount == null) {
+        ConnectScreen(
+            isVerifying = isVerifyingLogin,
+            loginError = loginError,
+            onCookiesCaptured = { cookieHeader, csrfToken, dsUserId ->
+                viewModel.onInstagramCookiesCaptured(
+                    cookieHeader = cookieHeader,
+                    csrfToken = csrfToken,
+                    dsUserId = dsUserId,
+                    onSuccess = {},
+                )
+            },
+            onClearError = viewModel::clearLoginError,
+        )
+        return
+    }
+
+    val navController = rememberNavController()
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is UiEvent.NavigateToResults -> {
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/${event.batchId}") {
+                        popUpTo(AppRoutes.ROUTE_HOME)
+                    }
+                }
+                is UiEvent.ShowMessage -> {
+                    Toast.makeText(context, event.message, Toast.LENGTH_SHORT).show()
+                }
+                UiEvent.RequireReconnect -> {
+                    viewModel.disconnectAccount()
+                }
+            }
+        }
+    }
+
+    NavHost(
+        navController = navController,
+        startDestination = AppRoutes.ROUTE_HOME,
+    ) {
+        composable(AppRoutes.ROUTE_HOME) {
+            HomeScreen(
+                account = activeAccount,
+                recentBatches = recentBatches,
+                onOpenExtract = {
+                    viewModel.resetExtractFlow()
+                    navController.navigate(AppRoutes.ROUTE_EXTRACT)
+                },
+                onOpenSearch = {
+                    navController.navigate(AppRoutes.ROUTE_SEARCH)
+                },
+                onOpenBatch = { batchId ->
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
+                },
+                onDeleteBatch = viewModel::deleteBatch,
+                onDisconnect = viewModel::disconnectAccount,
+            )
+        }
+
+        composable(AppRoutes.ROUTE_EXTRACT) {
+            ExtractScreen(
+                state = extractState,
+                onUrlChange = viewModel::updateUrlInput,
+                onContinueUrl = viewModel::validateAndProceedUrl,
+                onSelectMode = viewModel::startExtraction,
+                onBackToUrl = viewModel::backToUrlStep,
+                onStopAndShowPartial = viewModel::stopAndShowPartialResults,
+                onRetry = {
+                    extractState.selectedType?.let { viewModel.startExtraction(it) }
+                },
+                onReconnect = viewModel::disconnectAccount,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(
+            route = "${AppRoutes.ROUTE_RESULTS}/{batchId}",
+            arguments = listOf(navArgument("batchId") { type = NavType.StringType }),
+        ) { backStackEntry ->
+            val batchId = backStackEntry.arguments?.getString("batchId").orEmpty()
+            LaunchedEffect(batchId) {
+                if (batchId.isNotBlank()) {
+                    viewModel.loadBatchById(batchId)
+                }
+            }
+            ResultsTableScreen(
+                state = resultsState,
+                onFilterChange = viewModel::updateResultsFilter,
+                onKindFilterChange = viewModel::updateKindFilter,
+                onSortChange = viewModel::updateSortOrder,
+                onViewModeChange = viewModel::updateViewMode,
+                onToggleParentCollapsed = viewModel::toggleParentCollapsed,
+                onInspectInSearch = { url ->
+                    navController.navigate(AppRoutes.ROUTE_SEARCH)
+                    viewModel.performSearch(url)
+                },
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_SEARCH) {
+            SearchScreen(
+                state = searchState,
+                onQueryChange = viewModel::updateSearchQuery,
+                onSearchSubmit = viewModel::performSearch,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+    }
+}

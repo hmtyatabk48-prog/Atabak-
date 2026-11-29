@@ -1,0 +1,124 @@
+package com.example.util
+
+import com.example.domain.model.ParsedInstagramUrl
+import java.math.BigInteger
+import java.net.URI
+
+object InstagramUrlParser {
+
+    private const val IG_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    private val ALLOWED_HOSTS = setOf(
+        "instagram.com",
+        "www.instagram.com",
+        "m.instagram.com",
+        "instagr.am",
+        "www.instagr.am",
+    )
+
+    private val POST_PATH_REGEX =
+        Regex("^/(?:[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/c/(\\d+))?/?$")
+
+    private val COMMENT_ID_REGEX = Regex("^\\d{10,25}$")
+
+    fun parsePostOrCommentUrl(rawInput: String): ParsedInstagramUrl? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+
+        val normalized = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("http://", ignoreCase = true) ->
+                "https://" + trimmed.substring(7)
+            trimmed.startsWith("instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("m.instagram.com", ignoreCase = true) ->
+                "https://$trimmed"
+            else -> return null
+        }
+
+        val uri = try {
+            URI(normalized)
+        } catch (_: Exception) {
+            return null
+        }
+
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "https") return null
+
+        val host = uri.host?.lowercase() ?: return null
+        if (host !in ALLOWED_HOSTS) return null
+
+        val path = uri.path ?: return null
+        val match = POST_PATH_REGEX.matchEntire(path) ?: return null
+
+        val rawType = match.groupValues[1].lowercase()
+        val normalizedType = if (rawType == "reels") "reel" else rawType
+        val shortcode = match.groupValues[2]
+        val commentId = match.groupValues[3].takeIf { it.isNotBlank() }
+
+        val mediaId = shortcodeToMediaId(shortcode)?.toString() ?: return null
+        val canonicalPostUrl = "https://www.instagram.com/$normalizedType/$shortcode/"
+
+        return ParsedInstagramUrl(
+            postType = normalizedType,
+            shortcode = shortcode,
+            mediaId = mediaId,
+            commentId = commentId,
+            canonicalPostUrl = canonicalPostUrl,
+        )
+    }
+
+    fun isStandaloneCommentId(rawInput: String): Boolean {
+        return COMMENT_ID_REGEX.matches(rawInput.trim())
+    }
+
+    fun shortcodeToMediaId(shortcode: String): BigInteger? {
+        if (shortcode.isBlank()) return null
+        var id = BigInteger.ZERO
+        val base = BigInteger.valueOf(64L)
+        for (ch in shortcode) {
+            val idx = IG_ALPHABET.indexOf(ch)
+            if (idx < 0) return null
+            id = id.multiply(base).add(BigInteger.valueOf(idx.toLong()))
+        }
+        return if (id > BigInteger.ZERO) id else null
+    }
+
+    fun buildCommentUrl(postType: String, shortcode: String, commentId: String): String {
+        val safeType = if (postType == "reels") "reel" else postType
+        return "https://www.instagram.com/$safeType/$shortcode/c/$commentId"
+    }
+
+    fun buildPostLikeReference(
+        postType: String,
+        shortcode: String,
+        userId: String,
+    ): String {
+        val safeType = if (postType == "reels") "reel" else postType
+        return "https://www.instagram.com/$safeType/$shortcode/l/$userId"
+    }
+
+    fun buildCommentLikeReference(
+        postType: String,
+        shortcode: String,
+        commentId: String,
+        userId: String,
+    ): String {
+        val safeType = if (postType == "reels") "reel" else postType
+        return "https://www.instagram.com/$safeType/$shortcode/c/$commentId/l/$userId"
+    }
+
+    fun isSafeInstagramHttpsUrl(url: String): Boolean {
+        return try {
+            val uri = URI(url)
+            uri.scheme.equals("https", ignoreCase = true) &&
+                (uri.host?.lowercase() in ALLOWED_HOSTS ||
+                    uri.host?.lowercase()?.endsWith(".instagram.com") == true ||
+                    uri.host?.lowercase()?.endsWith(".cdninstagram.com") == true ||
+                    uri.host?.lowercase()?.endsWith(".fbcdn.net") == true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+}

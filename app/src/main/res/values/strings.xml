@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">اینستاکامینت</string>
+    <string name="tagline">تحلیلگر هوشمند کامنت‌ها و تعاملات اینستاگرام</string>
+    <string name="connect_instagram">متصل شدن به اینستاگرام</string>
+    <string name="connecting_instagram">در حال اتصال به اینستاگرام…</string>
+    <string name="connected_as">متصل به حساب @%1$s</string>
+    <string name="disconnect_account">خروج از حساب</string>
+    <string name="action_extract">استخراج</string>
+    <string name="action_search">جستجو</string>
+    <string name="extract_url_prompt">لینک پست یا ریلز را وارد کنید</string>
+    <string name="extract_url_hint">https://www.instagram.com/p/DdURPsZsMYj/</string>
+    <string name="extract_url_invalid">لینک واردشده معتبر نیست. لطفاً لینک کامل پست یا ریلز اینستاگرام (شامل /p/ یا /reel/) را وارد کنید.</string>
+    <string name="paste_clipboard">چسباندن</string>
+    <string name="continue_step">ادامه</string>
+    <string name="search_input_prompt">لینک یا شناسه کامنت را وارد کنید</string>
+    <string name="search_input_hint">https://www.instagram.com/p/DdURPsZsMYj/c/18116096213055905</string>
+    <string name="export_csv">خروجی اکسل (CSV)</string>
+    <string name="back">بازگشت</string>
+</resources>

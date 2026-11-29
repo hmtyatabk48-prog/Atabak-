@@ -1,0 +1,121 @@
+package com.example.domain.model
+
+enum class ExtractionType(
+    val titleFa: String,
+    val subtitleFa: String,
+    val includesComments: Boolean,
+    val includesPostLikes: Boolean,
+    val includesCommentLikes: Boolean,
+) {
+    COMMENTS_ONLY(
+        titleFa = "استخراج کامنت‌ها",
+        subtitleFa = "تمامی کامنت‌ها به همراه زیرمجموعه پاسخ‌ها (ریپلای‌ها)",
+        includesComments = true,
+        includesPostLikes = false,
+        includesCommentLikes = false,
+    ),
+    POST_LIKES_ONLY(
+        titleFa = "استخراج لایک‌های پست",
+        subtitleFa = "لیست کامل کاربران لایک‌کننده پست یا ریلز",
+        includesComments = false,
+        includesPostLikes = true,
+        includesCommentLikes = false,
+    ),
+    COMMENT_LIKES_ONLY(
+        titleFa = "استخراج لایک‌های کامنت",
+        subtitleFa = "شناسایی کاربرانی که کامنت‌های پست را لایک کرده‌اند",
+        includesComments = false,
+        includesPostLikes = false,
+        includesCommentLikes = true,
+    ),
+    POST_LIKES_AND_COMMENTS(
+        titleFa = "استخراج لایک و کامنت پست",
+        subtitleFa = "استخراج هم‌زمان لایک‌های پست و تمامی کامنت‌ها و پاسخ‌ها",
+        includesComments = true,
+        includesPostLikes = true,
+        includesCommentLikes = false,
+    ),
+    ALL(
+        titleFa = "استخراج لایک و کامنت و لایک کامنت",
+        subtitleFa = "استخراج جامع ۰ تا ۱۰۰: لایک پست، کامنت‌ها، پاسخ‌ها و لایک کامنت‌ها",
+        includesComments = true,
+        includesPostLikes = true,
+        includesCommentLikes = true,
+    ),
+}
+
+enum class ExtractedItemKind(val labelFa: String) {
+    COMMENT("کامنت"),
+    REPLY("پاسخ"),
+    POST_LIKE("لایک پست"),
+    COMMENT_LIKE("لایک کامنت"),
+}
+
+data class InstagramAccount(
+    val userId: String,
+    val username: String,
+    val fullName: String,
+    val profilePicUrl: String,
+    val sessionCookie: String,
+    val csrfToken: String,
+    val connectedAtMillis: Long,
+)
+
+data class ParsedInstagramUrl(
+    val postType: String, // "p", "reel", "tv"
+    val shortcode: String,
+    val mediaId: String,
+    val commentId: String? = null,
+    val canonicalPostUrl: String,
+)
+
+data class ExtractedRecord(
+    val uniqueKey: String,
+    val kind: ExtractedItemKind,
+    val itemId: String,
+    val parentCommentId: String? = null,
+    val targetCommentId: String? = null,
+    val userId: String,
+    val username: String,
+    val fullName: String,
+    val profilePicUrl: String,
+    val isVerified: Boolean,
+    val text: String,
+    val createdAtUtc: Long,
+    val likeCount: Int,
+    val replyCount: Int,
+    val referenceUrl: String,
+)
+
+data class ExtractionProgress(
+    val phaseTitle: String,
+    val detailText: String,
+    val fetchedComments: Int = 0,
+    val fetchedReplies: Int = 0,
+    val fetchedPostLikes: Int = 0,
+    val fetchedCommentLikes: Int = 0,
+    val pagesCompleted: Int = 0,
+    val fraction: Float? = null,
+)
+
+data class ExtractionBatch(
+    val batchId: String,
+    val postUrl: String,
+    val postType: String,
+    val shortcode: String,
+    val mediaId: String,
+    val extractionType: ExtractionType,
+    val extractedAtMillis: Long,
+    val totalComments: Int,
+    val totalReplies: Int,
+    val totalPostLikes: Int,
+    val totalCommentLikes: Int,
+    val items: List<ExtractedRecord>,
+)
+
+data class SearchCommentResult(
+    val targetComment: ExtractedRecord,
+    val parentComment: ExtractedRecord? = null,
+    val replies: List<ExtractedRecord> = emptyList(),
+    val sourceLabel: String,
+)

@@ -1,0 +1,8 @@
+{
+  "name": "اینستاکامینت",
+  "description": "اپلیکیشن حرفه‌ای اتصال به اینستاگرام، استخراج کامل کامنت‌ها، پاسخ‌ها و لایک‌ها در قالب جدول تعاملی و جستجوی دقیق لینک و شناسه کامنت",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
