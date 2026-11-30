@@ -548,7 +548,11 @@ private fun isAllowedLoginUri(uri: Uri): Boolean {
     val host = uri.host?.lowercase() ?: return false
     return host == "instagram.com" ||
         host.endsWith(".instagram.com") ||
+        host == "cdninstagram.com" ||
+        host.endsWith(".cdninstagram.com") ||
         host == "facebook.com" ||
         host.endsWith(".facebook.com") ||
+        host == "meta.com" ||
+        host.endsWith(".meta.com") ||
         host.endsWith(".fbcdn.net")
 }
