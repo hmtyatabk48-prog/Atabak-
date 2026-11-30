@@ -59,6 +59,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,17 +69,23 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.remote.InstagramApiClient
+import com.example.data.remote.WebViewUserHint
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.json.JSONTokener
+import kotlin.coroutines.resume
 
 private const val MOBILE_CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-private const val DESKTOP_CHROME_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private const val DESKTOP_CHROME_UA = InstagramApiClient.WEB_DESKTOP_USER_AGENT
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -89,19 +96,29 @@ fun InstagramAuthScreen(
     onClearError: () -> Unit,
     onBack: () -> Unit,
     onSwitchToSessionId: () -> Unit,
-    onCookiesCaptured: (cookieHeader: String, csrfToken: String, dsUserId: String) -> Unit,
+    onCookiesCaptured: (
+        cookieHeader: String,
+        csrfToken: String,
+        dsUserId: String,
+        userAgent: String,
+        webViewHint: WebViewUserHint?,
+    ) -> Unit,
 ) {
     BackHandler { onBack() }
 
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     var pageProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
     var desktopMode by remember { mutableStateOf(true) }
+    var isCollectingConfirm by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var loadErrorText by remember { mutableStateOf<String?>(null) }
     var inlineWarningText by remember { mutableStateOf<String?>(null) }
     var showSlowWarning by remember { mutableStateOf(false) }
     var hasDetectedSession by remember { mutableStateOf(false) }
+
+    val activeBusy = isVerifying || isCollectingConfirm
 
     fun refreshSessionIndicatorOnly() {
         val cookies = readMergedInstagramCookies()
@@ -123,26 +140,48 @@ fun InstagramAuthScreen(
     }
 
     fun confirmAndFinishLogin() {
+        if (activeBusy) return
         onClearError()
         inlineWarningText = null
-        val cm = CookieManager.getInstance()
-        cm.flush()
 
-        val cookies = readMergedInstagramCookies()
-        val sessionId = cookies["sessionid"].orEmpty()
-        if (sessionId.isBlank()) {
-            inlineWarningText =
-                "هنوز ورود کامل نشده است. لطفاً ورود و تأیید دو مرحله‌ای را تمام کنید و سپس دکمه «تأیید» را بزنید."
-            return
+        coroutineScope.launch {
+            isCollectingConfirm = true
+            try {
+                val cm = CookieManager.getInstance()
+                cm.flush()
+
+                // Probe live page state (document.cookie + DOM/viewer info) from the active WebView
+                val domProbe = webViewRef?.let { wv ->
+                    probeWebViewSessionState(wv)
+                }
+
+                val cookies = readMergedInstagramCookies(extraDocumentCookie = domProbe?.documentCookie)
+                val sessionId = cookies["sessionid"].orEmpty()
+                if (sessionId.isBlank()) {
+                    inlineWarningText =
+                        "هنوز ورود کامل نشده است. لطفاً ورود و تأیید دو مرحله‌ای را تمام کنید و سپس دکمه «تأیید» را بزنید."
+                    return@launch
+                }
+
+                // Copy sessionid to clipboard right as the user confirms login
+                copySessionIdToClipboard(sessionId)
+
+                val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                val csrfToken = cookies["csrftoken"].orEmpty()
+                val dsUserId = cookies["ds_user_id"].orEmpty()
+                val activeUa = if (desktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
+
+                onCookiesCaptured(
+                    cookieHeader,
+                    csrfToken,
+                    dsUserId,
+                    activeUa,
+                    domProbe?.userHint,
+                )
+            } finally {
+                isCollectingConfirm = false
+            }
         }
-
-        // Copy sessionid to clipboard right as the user confirms login
-        copySessionIdToClipboard(sessionId)
-
-        val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
-        val csrfToken = cookies["csrftoken"].orEmpty()
-        val dsUserId = cookies["ds_user_id"].orEmpty()
-        onCookiesCaptured(cookieHeader, csrfToken, dsUserId)
     }
 
     // Passively update UI status badge only — NEVER auto-close or auto-exit this screen.
@@ -416,7 +455,7 @@ fun InstagramAuthScreen(
 
                 Button(
                     onClick = { confirmAndFinishLogin() },
-                    enabled = !isVerifying,
+                    enabled = !activeBusy,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (hasDetectedSession) EmeraldConnected else CoralPrimary,
@@ -427,7 +466,7 @@ fun InstagramAuthScreen(
                         .height(50.dp)
                         .testTag("verify_login_button"),
                 ) {
-                    if (isVerifying) {
+                    if (activeBusy) {
                         CircularProgressIndicator(
                             color = Color.White,
                             strokeWidth = 2.5.dp,
@@ -458,7 +497,68 @@ fun InstagramAuthScreen(
     }
 }
 
-private fun readMergedInstagramCookies(): Map<String, String> {
+private data class WebViewProbeResult(
+    val documentCookie: String,
+    val userHint: WebViewUserHint?,
+)
+
+private suspend fun probeWebViewSessionState(webView: WebView): WebViewProbeResult? {
+    val script = """
+        (function() {
+            try {
+                var out = { cookie: document.cookie || '', username: '', userId: '', fullName: '', pic: '' };
+                var html = document.documentElement ? document.documentElement.innerHTML : '';
+                var viewerMatch = html.match(/"viewerId":"(\d+)"/) || html.match(/"actorID":"(\d+)"/);
+                if (viewerMatch) out.userId = viewerMatch[1];
+                var pvIdx = html.indexOf('PolarisViewer');
+                var slice = pvIdx >= 0 ? html.slice(pvIdx, pvIdx + 900) : html.slice(0, 4000);
+                var uMatch = slice.match(/"username":"([A-Za-z0-9._]+)"/);
+                if (uMatch) out.username = uMatch[1];
+                var fMatch = slice.match(/"full_name":"([^"]*)"/);
+                if (fMatch) out.fullName = fMatch[1];
+                var pMatch = slice.match(/"profile_pic_url":"([^"]+)"/);
+                if (pMatch) out.pic = pMatch[1].replace(/\\\//g, '/');
+                return JSON.stringify(out);
+            } catch (e) {
+                return '{}';
+            }
+        })();
+    """.trimIndent()
+
+    return withTimeoutOrNull(1800L) {
+        suspendCancellableCoroutine { cont ->
+            webView.evaluateJavascript(script) { rawResult ->
+                if (!cont.isActive) return@evaluateJavascript
+                val parsed = runCatching {
+                    val unwrapped = JSONTokener(rawResult ?: "{}").nextValue()
+                    val jsonStr = unwrapped as? String ?: rawResult ?: "{}"
+                    val json = JSONObject(jsonStr)
+                    val cookie = json.optString("cookie")
+                    val username = json.optString("username")
+                    val userId = json.optString("userId")
+                    val fullName = json.optString("fullName")
+                    val pic = json.optString("pic")
+                    val hint = if (username.isNotBlank() || userId.isNotBlank()) {
+                        WebViewUserHint(
+                            userId = userId,
+                            username = username,
+                            fullName = fullName,
+                            profilePicUrl = pic,
+                        )
+                    } else {
+                        null
+                    }
+                    WebViewProbeResult(documentCookie = cookie, userHint = hint)
+                }.getOrNull()
+                cont.resume(parsed)
+            }
+        }
+    }
+}
+
+private fun readMergedInstagramCookies(
+    extraDocumentCookie: String? = null,
+): Map<String, String> {
     val cm = CookieManager.getInstance()
     val urls = listOf(
         "https://www.instagram.com",
@@ -469,21 +569,27 @@ private fun readMergedInstagramCookies(): Map<String, String> {
     )
     val merged = linkedMapOf<String, String>()
     for (url in urls) {
-        val raw = cm.getCookie(url).orEmpty()
-        if (raw.isBlank()) continue
-        raw.split(";").forEach { part ->
-            val trimmed = part.trim()
-            val idx = trimmed.indexOf('=')
-            if (idx > 0) {
-                val key = trimmed.substring(0, idx).trim()
-                val value = trimmed.substring(idx + 1).trim()
-                if (key.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(key)) {
-                    merged[key] = value
-                }
+        mergeCookieStringInto(cm.getCookie(url).orEmpty(), merged)
+    }
+    if (!extraDocumentCookie.isNullOrBlank()) {
+        mergeCookieStringInto(extraDocumentCookie, merged)
+    }
+    return merged
+}
+
+private fun mergeCookieStringInto(raw: String, target: MutableMap<String, String>) {
+    if (raw.isBlank()) return
+    raw.split(";").forEach { part ->
+        val trimmed = part.trim()
+        val idx = trimmed.indexOf('=')
+        if (idx > 0) {
+            val key = trimmed.substring(0, idx).trim()
+            val value = trimmed.substring(idx + 1).trim()
+            if (key.isNotEmpty() && value.isNotEmpty() && !target.containsKey(key)) {
+                target[key] = value
             }
         }
     }
-    return merged
 }
 
 private fun isAllowedInstagramAuthUri(uri: Uri): Boolean {

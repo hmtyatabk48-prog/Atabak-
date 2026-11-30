@@ -32,7 +32,9 @@ object InstagramUrlParser {
                 "https://" + trimmed.substring(7)
             trimmed.startsWith("instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
-                trimmed.startsWith("m.instagram.com", ignoreCase = true) ->
+                trimmed.startsWith("m.instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("instagr.am", ignoreCase = true) ||
+                trimmed.startsWith("www.instagr.am", ignoreCase = true) ->
                 "https://$trimmed"
             else -> return null
         }

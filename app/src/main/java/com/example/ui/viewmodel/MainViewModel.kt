@@ -9,6 +9,7 @@ import com.example.data.local.ExtractionHistoryRepository
 import com.example.data.local.SessionRepository
 import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.InstagramSessionExpiredException
+import com.example.data.remote.WebViewUserHint
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
@@ -153,6 +154,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cookieHeader: String,
         csrfToken: String,
         dsUserId: String,
+        userAgent: String = InstagramApiClient.WEB_DESKTOP_USER_AGENT,
+        webViewHint: WebViewUserHint? = null,
         onSuccess: () -> Unit,
     ) {
         if (_isVerifyingLogin.value) return
@@ -160,7 +163,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isVerifyingLogin.value = true
             _loginError.value = null
             try {
-                val account = apiClient.verifySession(cookieHeader, csrfToken, dsUserId)
+                val account = apiClient.verifySession(
+                    cookieHeader = cookieHeader,
+                    csrfToken = csrfToken,
+                    dsUserId = dsUserId,
+                    userAgent = userAgent,
+                    webViewHint = webViewHint,
+                )
                 sessionRepository.saveAccount(account)
                 onSuccess()
             } catch (e: Exception) {

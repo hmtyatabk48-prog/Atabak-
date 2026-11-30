@@ -101,11 +101,13 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                     showInAppAuthScreen = false
                     openSessionDialog = true
                 },
-                onCookiesCaptured = { cookieHeader, csrfToken, dsUserId ->
+                onCookiesCaptured = { cookieHeader, csrfToken, dsUserId, userAgent, webViewHint ->
                     viewModel.onInstagramCookiesCaptured(
                         cookieHeader = cookieHeader,
                         csrfToken = csrfToken,
                         dsUserId = dsUserId,
+                        userAgent = userAgent,
+                        webViewHint = webViewHint,
                         onSuccess = { showInAppAuthScreen = false },
                     )
                 },

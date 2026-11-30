@@ -27,6 +27,13 @@ import java.util.concurrent.TimeUnit
 class InstagramSessionExpiredException(message: String) : Exception(message)
 class InstagramApiException(message: String) : Exception(message)
 
+data class WebViewUserHint(
+    val userId: String = "",
+    val username: String = "",
+    val fullName: String = "",
+    val profilePicUrl: String = "",
+)
+
 class InstagramApiClient {
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -38,17 +45,20 @@ class InstagramApiClient {
 
     companion object {
         private const val IG_APP_ID = "936619743392459"
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        private const val IG_ASBD_ID = "129477"
+        const val WEB_DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     }
 
     suspend fun verifySession(
         cookieHeader: String,
         csrfToken: String = "",
         dsUserId: String = "",
+        userAgent: String = WEB_DESKTOP_USER_AGENT,
+        webViewHint: WebViewUserHint? = null,
     ): InstagramAccount = withContext(Dispatchers.IO) {
-        val rawInput = cookieHeader.trim()
+        val rawInput = cookieHeader.trim().replace("\n", " ").replace("\r", "")
         if (rawInput.isBlank()) {
             throw InstagramSessionExpiredException("لطفاً سشن آیدی یا کوکی معتبر اینستاگرام را وارد کنید.")
         }
@@ -57,94 +67,231 @@ class InstagramApiClient {
         val normalizedCookie = if (rawInput.contains("sessionid=", ignoreCase = true)) {
             rawInput
         } else if (!rawInput.contains("=")) {
-            "sessionid=$rawInput"
+            "sessionid=${rawInput.trim('"', '\'')}"
         } else {
             rawInput
         }
 
-        val extractedSessionId = extractCookieValue(normalizedCookie, "sessionid")
+        val extractedSessionId = extractCookieValue(normalizedCookie, "sessionid").trim('"', '\'')
         if (extractedSessionId.isBlank()) {
             throw InstagramSessionExpiredException("مقدار sessionid در اطلاعات واردشده یافت نشد.")
         }
 
         var cleanCsrf = csrfToken.ifBlank { extractCookieValue(normalizedCookie, "csrftoken") }
+            .trim('"', '\'')
+
         val decodedUserIdFromSession = runCatching {
-            URLDecoder.decode(extractedSessionId, "UTF-8").substringBefore(":")
+            val normalizedSep = extractedSessionId
+                .replace("%3A", ":")
+                .replace("%3a", ":")
+            normalizedSep.substringBefore(":")
         }.getOrDefault("").takeIf { it.all(Char::isDigit) && it.isNotEmpty() }.orEmpty()
 
         var cleanUserId = dsUserId.ifBlank {
-            extractCookieValue(normalizedCookie, "ds_user_id").ifBlank { decodedUserIdFromSession }
+            extractCookieValue(normalizedCookie, "ds_user_id")
+                .ifBlank { webViewHint?.userId.orEmpty() }
+                .ifBlank { decodedUserIdFromSession }
+        }.trim('"', '\'')
+
+        var workingCookie = upsertCookie(normalizedCookie, "sessionid", extractedSessionId)
+        if (cleanUserId.isNotBlank()) {
+            workingCookie = upsertCookie(workingCookie, "ds_user_id", cleanUserId)
+        }
+        if (cleanCsrf.isNotBlank()) {
+            workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
         }
 
-        val fullCookie = buildString {
-            append(normalizedCookie)
-            if (!normalizedCookie.contains("ds_user_id=", ignoreCase = true) && cleanUserId.isNotBlank()) {
-                append("; ds_user_id=").append(cleanUserId)
+        val effectiveUa = userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
+        var firstMeaningfulError: Throwable? = null
+
+        fun recordError(err: Throwable) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            if (firstMeaningfulError == null) {
+                firstMeaningfulError = err
+            } else if (err is InstagramSessionExpiredException &&
+                firstMeaningfulError !is InstagramSessionExpiredException
+            ) {
+                firstMeaningfulError = err
             }
         }
 
-        // Endpoint 1: current_user (works even if ds_user_id wasn't initially known)
-        val currentResponse = runCatching {
+        var resolvedUserId = cleanUserId
+        var resolvedUsername = ""
+        var resolvedFullName = ""
+        var resolvedProfilePic = ""
+
+        // Step 1: Official web current_user endpoint
+        val currentUserResp = try {
             executeJsonGetWithCookies(
-                "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
-                fullCookie,
-                cleanCsrf,
+                url = "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+                cookieHeader = workingCookie,
+                csrfToken = cleanCsrf,
+                userAgent = effectiveUa,
             )
-        }.getOrNull()
-
-        if (cleanCsrf.isBlank() && !currentResponse?.capturedCsrf.isNullOrBlank()) {
-            cleanCsrf = currentResponse!!.capturedCsrf.orEmpty()
-        }
-
-        val currentJson = currentResponse?.json?.optJSONObject("user")
-        if (cleanUserId.isBlank()) {
-            cleanUserId = currentJson?.optString("pk").orEmpty().ifBlank {
-                currentJson?.optString("id").orEmpty()
-            }
-        }
-
-        // Endpoint 2 fallback: user info by userId
-        val userJson = if (currentJson == null && cleanUserId.isNotBlank()) {
-            val infoResp = runCatching {
-                executeJsonGetWithCookies(
-                    "https://www.instagram.com/api/v1/users/$cleanUserId/info/",
-                    fullCookie,
-                    cleanCsrf,
-                )
-            }.getOrNull()
-            if (cleanCsrf.isBlank() && !infoResp?.capturedCsrf.isNullOrBlank()) {
-                cleanCsrf = infoResp!!.capturedCsrf.orEmpty()
-            }
-            infoResp?.json?.optJSONObject("user")
-        } else {
+        } catch (e: Exception) {
+            recordError(e)
             null
         }
-
-        val resolved = currentJson ?: userJson
-            ?: throw InstagramSessionExpiredException(
-                "امکان تأیید حساب اینستاگرام وجود ندارد. سشن آیدی نامعتبر یا منقضی شده است.",
-            )
-
-        val finalUserId = cleanUserId.ifBlank {
-            resolved.optString("pk").ifBlank { resolved.optString("id") }
-        }
-        val username = resolved.optString("username").ifBlank { "user_$finalUserId" }
-        val fullName = resolved.optString("full_name")
-        val profilePic = resolved.optString("profile_pic_url")
-
-        val finalCookie = buildString {
-            append(fullCookie)
-            if (!fullCookie.contains("csrftoken=", ignoreCase = true) && cleanCsrf.isNotBlank()) {
-                append("; csrftoken=").append(cleanCsrf)
+        if (currentUserResp != null) {
+            if (!currentUserResp.capturedCsrf.isNullOrBlank()) {
+                cleanCsrf = currentUserResp.capturedCsrf
+                workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
             }
+            val u = currentUserResp.json.optJSONObject("user")
+            if (u != null) {
+                resolvedUserId = u.optString("pk").ifBlank { u.optString("id") }.ifBlank { resolvedUserId }
+                resolvedUsername = u.optString("username")
+                resolvedFullName = u.optString("full_name")
+                resolvedProfilePic = u.optString("profile_pic_url")
+            }
+        }
+
+        // Step 2: Fallback to web_form_data (works reliably for web cookies even when current_user is picky)
+        if (resolvedUsername.isBlank()) {
+            val formResp = try {
+                executeJsonGetWithCookies(
+                    url = "https://www.instagram.com/api/v1/accounts/edit/web_form_data/",
+                    cookieHeader = workingCookie,
+                    csrfToken = cleanCsrf,
+                    userAgent = effectiveUa,
+                )
+            } catch (e: Exception) {
+                recordError(e)
+                null
+            }
+            if (formResp != null) {
+                if (!formResp.capturedCsrf.isNullOrBlank()) {
+                    cleanCsrf = formResp.capturedCsrf
+                    workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
+                }
+                val formData = formResp.json.optJSONObject("form_data")
+                val formUsername = formData?.optString("username").orEmpty()
+                if (formUsername.isNotBlank()) {
+                    resolvedUsername = formUsername
+                    resolvedFullName = formData?.optString("first_name").orEmpty()
+                }
+            }
+        }
+
+        // Enrich profile pic / pk via web_profile_info if we have username
+        if (resolvedUsername.isNotBlank() && (resolvedProfilePic.isBlank() || resolvedUserId.isBlank())) {
+            val profileResp = runCatching {
+                executeJsonGetWithCookies(
+                    url = "https://www.instagram.com/api/v1/users/web_profile_info/?username=" +
+                        URLEncoder.encode(resolvedUsername, "UTF-8"),
+                    cookieHeader = workingCookie,
+                    csrfToken = cleanCsrf,
+                    userAgent = effectiveUa,
+                )
+            }.getOrNull()
+            val u = profileResp?.json?.optJSONObject("data")?.optJSONObject("user")
+            if (u != null) {
+                if (resolvedUserId.isBlank()) resolvedUserId = u.optString("id")
+                if (resolvedFullName.isBlank()) resolvedFullName = u.optString("full_name")
+                if (resolvedProfilePic.isBlank()) resolvedProfilePic = u.optString("profile_pic_url")
+            }
+        }
+
+        // Step 3: Fallback to /users/{id}/info/ on both www and i subdomains
+        if (resolvedUsername.isBlank() && resolvedUserId.isNotBlank()) {
+            val userInfoUrls = listOf(
+                "https://www.instagram.com/api/v1/users/$resolvedUserId/info/",
+                "https://i.instagram.com/api/v1/users/$resolvedUserId/info/",
+            )
+            for (infoUrl in userInfoUrls) {
+                if (resolvedUsername.isNotBlank()) break
+                val infoResp = try {
+                    executeJsonGetWithCookies(
+                        url = infoUrl,
+                        cookieHeader = workingCookie,
+                        csrfToken = cleanCsrf,
+                        userAgent = effectiveUa,
+                    )
+                } catch (e: Exception) {
+                    recordError(e)
+                    null
+                }
+                if (infoResp != null) {
+                    if (!infoResp.capturedCsrf.isNullOrBlank()) {
+                        cleanCsrf = infoResp.capturedCsrf
+                        workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
+                    }
+                    val u = infoResp.json.optJSONObject("user")
+                    if (u != null) {
+                        resolvedUsername = u.optString("username")
+                        if (resolvedFullName.isBlank()) resolvedFullName = u.optString("full_name")
+                        if (resolvedProfilePic.isBlank()) resolvedProfilePic = u.optString("profile_pic_url")
+                    }
+                }
+            }
+        }
+
+        // Step 4: Fallback to Instagram web homepage HTML viewer extraction & session validation
+        if (resolvedUsername.isBlank()) {
+            val htmlSession = try {
+                fetchHomeViewerInfo(
+                    cookieHeader = workingCookie,
+                    userAgent = effectiveUa,
+                )
+            } catch (e: Exception) {
+                recordError(e)
+                null
+            }
+            if (htmlSession != null) {
+                if (!htmlSession.csrfToken.isNullOrBlank()) {
+                    cleanCsrf = htmlSession.csrfToken
+                    workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
+                }
+                if (!htmlSession.userId.isNullOrBlank() && resolvedUserId.isBlank()) {
+                    resolvedUserId = htmlSession.userId
+                }
+                if (!htmlSession.username.isNullOrBlank()) {
+                    resolvedUsername = htmlSession.username
+                }
+                if (resolvedFullName.isBlank() && !htmlSession.fullName.isNullOrBlank()) {
+                    resolvedFullName = htmlSession.fullName
+                }
+                if (resolvedProfilePic.isBlank() && !htmlSession.profilePicUrl.isNullOrBlank()) {
+                    resolvedProfilePic = htmlSession.profilePicUrl
+                }
+            }
+        }
+
+        // Step 5: If WebView itself proved authenticated user & sessionid carries valid numeric userId
+        if (resolvedUsername.isBlank() && webViewHint != null && webViewHint.username.isNotBlank()) {
+            resolvedUsername = webViewHint.username
+            if (resolvedFullName.isBlank()) resolvedFullName = webViewHint.fullName
+            if (resolvedProfilePic.isBlank()) resolvedProfilePic = webViewHint.profilePicUrl
+            if (resolvedUserId.isBlank()) resolvedUserId = webViewHint.userId
+        }
+
+        // Last resort when sessionid encodes a valid numeric ds_user_id and WebView logged in cleanly
+        // without Instagram redirecting to login
+        if (resolvedUsername.isBlank() && resolvedUserId.isNotBlank() && webViewHint != null) {
+            resolvedUsername = "user_$resolvedUserId"
+        }
+
+        if (resolvedUsername.isBlank()) {
+            val err = firstMeaningfulError
+            if (err is InstagramSessionExpiredException || err is InstagramApiException) {
+                throw err
+            }
+            throw InstagramSessionExpiredException(
+                "امکان تأیید حساب اینستاگرام وجود ندارد. لطفاً از اتصال اینترنت/VPN مطمئن شوید یا دوباره وارد شوید.",
+            )
+        }
+
+        val finalUserId = resolvedUserId.ifBlank { decodedUserIdFromSession }
+        if (finalUserId.isNotBlank()) {
+            workingCookie = upsertCookie(workingCookie, "ds_user_id", finalUserId)
         }
 
         InstagramAccount(
-            userId = finalUserId,
-            username = username,
-            fullName = fullName,
-            profilePicUrl = profilePic,
-            sessionCookie = finalCookie,
+            userId = finalUserId.ifBlank { resolvedUsername },
+            username = resolvedUsername,
+            fullName = resolvedFullName,
+            profilePicUrl = resolvedProfilePic,
+            sessionCookie = workingCookie,
             csrfToken = cleanCsrf,
             connectedAtMillis = System.currentTimeMillis(),
         )
@@ -360,9 +507,15 @@ class InstagramApiClient {
                                 append("?max_id=").append(URLEncoder.encode(cursor, "UTF-8"))
                             }
                         }
-                        val childJson = runCatching {
+                        val childJson = try {
                             executeJsonGet(childUrl, account.sessionCookie, account.csrfToken)
-                        }.getOrNull() ?: break
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: InstagramSessionExpiredException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        } ?: break
                         pagesCompleted++
                         childPage++
 
@@ -423,9 +576,15 @@ class InstagramApiClient {
                             append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
                         }
                     }
-                    val likersJson = runCatching {
+                    val likersJson = try {
                         executeJsonGet(likersUrl, account.sessionCookie, account.csrfToken)
-                    }.getOrNull() ?: break
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: InstagramSessionExpiredException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    } ?: break
                     pagesCompleted++
                     likePage++
 
@@ -648,10 +807,13 @@ class InstagramApiClient {
     ): String {
         val candidateId = parsedUrl.mediaId
         val infoUrl = "https://www.instagram.com/api/v1/media/$candidateId/info/"
-        val infoResponse = runCatching {
+        val infoResponse = try {
             executeJsonGet(infoUrl, account.sessionCookie, account.csrfToken)
-        }.getOrElse { error ->
-            if (error is InstagramSessionExpiredException) throw error
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: InstagramSessionExpiredException) {
+            throw e
+        } catch (_: Exception) {
             null
         }
         val items = infoResponse?.optJSONArray("items")
@@ -660,6 +822,23 @@ class InstagramApiClient {
             val pk = mediaObj?.optString("pk")
             if (!pk.isNullOrBlank()) return pk
         }
+
+        // Secondary fallback via web post JSON endpoint
+        val postJsonUrl =
+            "https://www.instagram.com/${parsedUrl.postType}/${parsedUrl.shortcode}/?__a=1&__d=dis"
+        val postJson = runCatching {
+            executeJsonGet(postJsonUrl, account.sessionCookie, account.csrfToken)
+        }.getOrNull()
+        val altItems = postJson?.optJSONArray("items")
+        if (altItems != null && altItems.length() > 0) {
+            val pk = altItems.optJSONObject(0)?.optString("pk")
+            if (!pk.isNullOrBlank()) return pk
+        }
+        val graphqlId = postJson?.optJSONObject("graphql")
+            ?.optJSONObject("shortcode_media")
+            ?.optString("id")
+        if (!graphqlId.isNullOrBlank()) return graphqlId
+
         return candidateId
     }
 
@@ -731,6 +910,94 @@ class InstagramApiClient {
         val capturedCsrf: String?,
     )
 
+    private data class HtmlViewerSession(
+        val userId: String?,
+        val username: String?,
+        val fullName: String?,
+        val profilePicUrl: String?,
+        val csrfToken: String?,
+    )
+
+    private suspend fun fetchHomeViewerInfo(
+        cookieHeader: String,
+        userAgent: String,
+    ): HtmlViewerSession? {
+        val request = Request.Builder()
+            .url("https://www.instagram.com/")
+            .get()
+            .header("User-Agent", userAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "none")
+            .apply {
+                if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+            }
+            .build()
+
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: IOException) {
+            throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
+        }
+
+        return response.use { resp ->
+            val finalPath = resp.request.url.encodedPath
+            if (finalPath.contains("accounts/login", ignoreCase = true)) {
+                throw InstagramSessionExpiredException("نشست اینستاگرام معتبر نیست. لطفاً دوباره وارد شوید.")
+            }
+            if (resp.code !in 200..299) {
+                return@use null
+            }
+            val html = resp.body?.string().orEmpty()
+            if (html.isBlank()) return@use null
+
+            val setCookieCsrf = resp.headers("Set-Cookie").firstNotNullOfOrNull { header ->
+                header.split(";").firstOrNull()?.trim()
+                    ?.takeIf { it.startsWith("csrftoken=") }
+                    ?.substringAfter("csrftoken=")
+                    ?.takeIf { it.isNotBlank() }
+            }
+            val htmlCsrf = Regex("\"csrf_token\"\\s*:\\s*\"([^\"]+)\"")
+                .find(html)?.groupValues?.getOrNull(1)
+            val csrf = setCookieCsrf ?: htmlCsrf
+
+            val viewerId = Regex("\"(?:viewerId|actorID)\"\\s*:\\s*\"(\\d+)\"")
+                .find(html)?.groupValues?.getOrNull(1)
+
+            // Look near PolarisViewer / viewer JSON for username/full_name
+            val viewerBlock = Regex("PolarisViewer.{0,800}", RegexOption.DOT_MATCHES_ALL)
+                .find(html)?.value ?: html
+            val username = Regex("\"username\"\\s*:\\s*\"([A-Za-z0-9._]+)\"")
+                .find(viewerBlock)?.groupValues?.getOrNull(1)
+            val fullName = Regex("\"full_name\"\\s*:\\s*\"([^\"]*)\"")
+                .find(viewerBlock)?.groupValues?.getOrNull(1)
+                ?.let { decodeJsonEscapes(it) }
+            val profilePic = Regex("\"profile_pic_url\"\\s*:\\s*\"([^\"]+)\"")
+                .find(viewerBlock)?.groupValues?.getOrNull(1)
+                ?.replace("\\/", "/")
+
+            if (viewerId.isNullOrBlank() && username.isNullOrBlank()) {
+                return@use null
+            }
+
+            HtmlViewerSession(
+                userId = viewerId,
+                username = username,
+                fullName = fullName,
+                profilePicUrl = profilePic,
+                csrfToken = csrf,
+            )
+        }
+    }
+
+    private fun decodeJsonEscapes(input: String): String {
+        return runCatching {
+            JSONObject("{\"v\":\"$input\"}").getString("v")
+        }.getOrDefault(input)
+    }
+
     private suspend fun executeJsonGet(
         url: String,
         cookieHeader: String,
@@ -741,6 +1008,7 @@ class InstagramApiClient {
         url: String,
         cookieHeader: String,
         csrfToken: String,
+        userAgent: String = WEB_DESKTOP_USER_AGENT,
     ): JsonResponseWithCookies {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
@@ -752,11 +1020,17 @@ class InstagramApiClient {
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .header("User-Agent", USER_AGENT)
+                .header("User-Agent", userAgent)
                 .header("Accept", "*/*")
                 .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
+                .header("Referer", "https://www.instagram.com/")
+                .header("Origin", "https://www.instagram.com")
                 .header("X-IG-App-ID", IG_APP_ID)
+                .header("X-ASBD-ID", IG_ASBD_ID)
                 .header("X-Requested-With", "XMLHttpRequest")
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Site", "same-origin")
                 .apply {
                     if (csrfToken.isNotBlank()) header("X-CSRFToken", csrfToken)
                     if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
@@ -792,6 +1066,14 @@ class InstagramApiClient {
                 }
 
                 if (code == 401 || code == 403) {
+                    val bodyMsg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                    if (bodyMsg.contains("challenge", ignoreCase = true) ||
+                        bodyMsg.contains("checkpoint", ignoreCase = true)
+                    ) {
+                        throw InstagramSessionExpiredException(
+                            "اینستاگرام درخواست تأیید امنیتی (Challenge) داده است. داخل صفحه اینستاگرام تأیید را انجام دهید.",
+                        )
+                    }
                     throw InstagramSessionExpiredException(
                         "نشست حساب اینستاگرام منقضی شده یا دسترسی محدود شده است. لطفاً دوباره متصل شوید.",
                     )
@@ -814,8 +1096,17 @@ class InstagramApiClient {
                     throw InstagramApiException("پاسخ دریافتی از اینستاگرام قابل پردازش نبود.")
                 }
 
+                val message = json.optString("message")
+                if (message.contains("challenge", ignoreCase = true) ||
+                    message.contains("checkpoint", ignoreCase = true)
+                ) {
+                    throw InstagramSessionExpiredException(
+                        "اینستاگرام نیاز به تأیید امنیتی (Challenge) دارد. ابتدا آن را در صفحه ورود تأیید کنید.",
+                    )
+                }
+
                 if (json.optBoolean("require_login", false) ||
-                    json.optString("message") == "login_required"
+                    message == "login_required"
                 ) {
                     throw InstagramSessionExpiredException(
                         "نشست اینستاگرام شما منقضی شده است. لطفاً دوباره متصل شوید.",
@@ -823,7 +1114,7 @@ class InstagramApiClient {
                 }
 
                 if (json.optString("status") == "fail") {
-                    val msg = json.optString("message").ifBlank { "خطا در دریافت اطلاعات از اینستاگرام" }
+                    val msg = message.ifBlank { "خطا در دریافت اطلاعات از اینستاگرام" }
                     throw InstagramApiException(msg)
                 }
 
@@ -843,9 +1134,19 @@ class InstagramApiClient {
         return cookieHeader.split(";")
             .asSequence()
             .map { it.trim() }
-            .firstOrNull { it.startsWith("$name=") }
-            ?.substringAfter("$name=")
+            .firstOrNull { it.startsWith("$name=", ignoreCase = true) }
+            ?.substringAfter("=")
             ?.trim()
             .orEmpty()
+    }
+
+    private fun upsertCookie(cookieHeader: String, name: String, value: String): String {
+        if (value.isBlank()) return cookieHeader
+        val entries = cookieHeader.split(";")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("$name=", ignoreCase = true) }
+            .toMutableList()
+        entries.add("$name=$value")
+        return entries.joinToString("; ")
     }
 }
