@@ -167,6 +167,44 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
             .firstNotNullOfOrNull { deserializePostMetadata(it.postMetadataJson) }
     }
 
+    suspend fun findAllUserActivity(
+        userId: String,
+        username: String,
+    ): List<HistoricalCommentMatch> {
+        if (userId.isBlank() && username.isBlank()) return emptyList()
+        return dao.findAllUserActivity(userId = userId, username = username).map { row ->
+            HistoricalCommentMatch(
+                batchId = row.record.batchId,
+                postUrl = row.postUrl,
+                shortcode = row.shortcode,
+                extractedAtMillis = row.extractedAtMillis,
+                record = row.record.toDomain(),
+            )
+        }
+    }
+
+    suspend fun getRecentSavedBatches(limit: Int = 40): List<ExtractionBatch> {
+        return dao.getRecentBatchesOnce(limit).map { entity ->
+            ExtractionBatch(
+                batchId = entity.batchId,
+                postUrl = entity.postUrl,
+                postType = entity.postType,
+                shortcode = entity.shortcode,
+                mediaId = entity.mediaId,
+                extractionType = runCatching {
+                    ExtractionType.valueOf(entity.extractionTypeName)
+                }.getOrDefault(ExtractionType.COMMENTS_ONLY),
+                extractedAtMillis = entity.extractedAtMillis,
+                totalComments = entity.totalComments,
+                totalReplies = entity.totalReplies,
+                totalPostLikes = entity.totalPostLikes,
+                totalCommentLikes = entity.totalCommentLikes,
+                items = emptyList(),
+                postMetadata = deserializePostMetadata(entity.postMetadataJson),
+            )
+        }
+    }
+
     suspend fun deleteBatch(batchId: String) {
         dao.deleteBatch(batchId)
     }

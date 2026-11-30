@@ -7,21 +7,26 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
 import com.example.data.local.ExtractionHistoryRepository
 import com.example.data.local.SessionRepository
+import com.example.data.remote.ActivityGatherProgress
 import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.InstagramExtendedApiClient
 import com.example.data.remote.InstagramSessionExpiredException
 import com.example.data.remote.WebViewUserHint
+import com.example.domain.model.ActivityGatherItem
+import com.example.domain.model.ActivityGatherKind
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
 import com.example.domain.model.ExtractionProgress
 import com.example.domain.model.ExtractionType
+import com.example.domain.model.HistoricalCommentMatch
 import com.example.domain.model.InstagramAccount
 import com.example.domain.model.InstagramProfileInfo
 import com.example.domain.model.ParsedInstagramUrl
 import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
 import com.example.util.InstagramUrlParser
+import com.example.util.ProfileLookupTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -111,6 +116,19 @@ data class ProfileSheetUiState(
     val profile: InstagramProfileInfo? = null,
 )
 
+data class InfoGatherUiState(
+    val queryInput: String = "",
+    val extraScopesInput: String = "",
+    val selectedFilter: ActivityGatherKind? = null,
+    val isLoading: Boolean = false,
+    val progress: ActivityGatherProgress? = null,
+    val error: String? = null,
+    val targetProfile: InstagramProfileInfo? = null,
+    val isOwnAccount: Boolean = false,
+    val scannedPostsCount: Int = 0,
+    val items: List<ActivityGatherItem> = emptyList(),
+)
+
 sealed interface UiEvent {
     data class NavigateToResults(val batchId: String) : UiEvent
     data class ShowMessage(val message: String) : UiEvent
@@ -165,6 +183,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isVerifyingLogin = MutableStateFlow(false)
     val isVerifyingLogin: StateFlow<Boolean> = _isVerifyingLogin.asStateFlow()
 
+    private val _refreshingAccountUserId = MutableStateFlow<String?>(null)
+    val refreshingAccountUserId: StateFlow<String?> = _refreshingAccountUserId.asStateFlow()
+
     private val _loginError = MutableStateFlow<String?>(null)
     val loginError: StateFlow<String?> = _loginError.asStateFlow()
 
@@ -183,12 +204,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _profileSheetState = MutableStateFlow(ProfileSheetUiState())
     val profileSheetState: StateFlow<ProfileSheetUiState> = _profileSheetState.asStateFlow()
 
+    private val _infoGatherState = MutableStateFlow(InfoGatherUiState())
+    val infoGatherState: StateFlow<InfoGatherUiState> = _infoGatherState.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var extractionJob: Job? = null
     private var filterJob: Job? = null
     private var previewMetaJob: Job? = null
+    private var infoGatherJob: Job? = null
     @Volatile
     private var latestSnapshot: List<ExtractedRecord> = emptyList()
 
@@ -265,6 +290,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             sessionRepository.setActiveAccount(userId)
             _events.emit(UiEvent.ShowMessage("حساب فعال تغییر یافت"))
+        }
+    }
+
+    fun autoRefreshAccountSession(targetAccount: InstagramAccount) {
+        if (_refreshingAccountUserId.value != null || _isVerifyingLogin.value) return
+        viewModelScope.launch {
+            _refreshingAccountUserId.value = targetAccount.userId
+            _loginError.value = null
+            try {
+                val refreshed = apiClient.refreshAccountSession(targetAccount)
+                val isCurrentlyActive = targetAccount.userId == accountState.value?.userId
+                sessionRepository.saveOrUpdateAccount(
+                    account = refreshed,
+                    replaceUserId = targetAccount.userId,
+                    setAsActive = isCurrentlyActive,
+                )
+                _events.emit(
+                    UiEvent.ShowMessage("سشن آیدی @${refreshed.username} به صورت خودکار از اینستاگرام بروزرسانی شد"),
+                )
+            } catch (e: Exception) {
+                _loginError.value = e.message
+                    ?: "خطا در بروزرسانی خودکار سشن؛ در صورت انقضای کامل، از جزئیات حساب دوباره وارد شوید."
+            } finally {
+                _refreshingAccountUserId.value = null
+            }
         }
     }
 
@@ -892,6 +942,203 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    // ===================== Info Gather ("کسب اطلاعات" OSINT Activity) =====================
+
+    fun updateInfoGatherQuery(value: String) {
+        _infoGatherState.update { it.copy(queryInput = value, error = null) }
+    }
+
+    fun updateInfoGatherExtraScopes(value: String) {
+        _infoGatherState.update { it.copy(extraScopesInput = value) }
+    }
+
+    fun updateInfoGatherFilter(kind: ActivityGatherKind?) {
+        _infoGatherState.update { it.copy(selectedFilter = kind) }
+    }
+
+    fun stopInfoGather() {
+        infoGatherJob?.cancel()
+        _infoGatherState.update { it.copy(isLoading = false) }
+    }
+
+    fun startInfoGather(overrideQuery: String? = null) {
+        val raw = (overrideQuery ?: _infoGatherState.value.queryInput).trim()
+        if (overrideQuery != null) {
+            _infoGatherState.update { it.copy(queryInput = raw) }
+        }
+        if (raw.isEmpty()) {
+            _infoGatherState.update {
+                it.copy(error = "لطفاً نام کاربری، لینک پروفایل یا آیدی عددی کاربر هدف را وارد کنید.")
+            }
+            return
+        }
+        val account = accountState.value
+        if (account == null) {
+            _infoGatherState.update {
+                it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.")
+            }
+            return
+        }
+
+        infoGatherJob?.cancel()
+        val extraScopes = _infoGatherState.value.extraScopesInput
+        infoGatherJob = viewModelScope.launch {
+            _infoGatherState.update {
+                it.copy(
+                    isLoading = true,
+                    error = null,
+                    targetProfile = null,
+                    isOwnAccount = false,
+                    scannedPostsCount = 0,
+                    items = emptyList(),
+                    progress = ActivityGatherProgress(
+                        phaseTitle = "آماده‌سازی بررسی",
+                        detailText = "بررسی سوابق محلی و شناسایی حساب هدف…",
+                        scannedPosts = 0,
+                        totalPosts = 0,
+                        foundLikes = 0,
+                        foundComments = 0,
+                    ),
+                )
+            }
+
+            // Initial fast DB lookup using parsed input before/alongside live scan
+            val parsedTarget = InstagramUrlParser.parseProfileInput(raw)
+            val preUserId = (parsedTarget as? ProfileLookupTarget.ByUserId)?.userId.orEmpty()
+            val preUsername = (parsedTarget as? ProfileLookupTarget.ByUsername)?.username.orEmpty()
+            val initialDbItems = withContext(Dispatchers.IO) {
+                if (preUserId.isNotBlank() || preUsername.isNotBlank()) {
+                    historyRepository.findAllUserActivity(preUserId, preUsername)
+                        .map { it.toActivityGatherItem() }
+                } else {
+                    emptyList()
+                }
+            }
+            if (initialDbItems.isNotEmpty()) {
+                _infoGatherState.update { it.copy(items = initialDbItems) }
+            }
+
+            val savedBatches = withContext(Dispatchers.IO) {
+                historyRepository.getRecentSavedBatches(limit = 35)
+            }
+            val savedPostsToInclude = savedBatches.map { batch ->
+                batch.postUrl to batch.postMetadata?.ownerUsername.orEmpty()
+            }
+
+            try {
+                val report = extendedApiClient.gatherUserActivity(
+                    targetInput = raw,
+                    extraScopesInput = extraScopes,
+                    savedPostsToInclude = savedPostsToInclude,
+                    account = account,
+                    onProgress = { prog ->
+                        _infoGatherState.update { state ->
+                            state.copy(
+                                progress = prog,
+                                scannedPostsCount = prog.scannedPosts,
+                            )
+                        }
+                    },
+                    onItemsUpdated = { liveItems ->
+                        _infoGatherState.update { state ->
+                            val merged = mergeGatherItems(liveItems, initialDbItems)
+                            state.copy(items = merged)
+                        }
+                    },
+                )
+
+                val finalDbItems = withContext(Dispatchers.IO) {
+                    historyRepository.findAllUserActivity(
+                        userId = report.targetProfile.userId,
+                        username = report.targetProfile.username,
+                    ).map { it.toActivityGatherItem() }
+                }
+                val mergedFinal = mergeGatherItems(report.items, finalDbItems)
+                _infoGatherState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = null,
+                        targetProfile = report.targetProfile,
+                        isOwnAccount = report.isOwnAccount,
+                        scannedPostsCount = report.scannedPostsCount,
+                        items = mergedFinal,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _infoGatherState.update { it.copy(isLoading = false) }
+            } catch (e: Exception) {
+                _infoGatherState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = e.message ?: "خطا در جمع‌آوری اطلاعات فعالیت کاربر",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun mergeGatherItems(
+        primary: List<ActivityGatherItem>,
+        secondary: List<ActivityGatherItem>,
+    ): List<ActivityGatherItem> {
+        val byKey = LinkedHashMap<String, ActivityGatherItem>()
+        primary.forEach { byKey.putIfAbsent(it.uniqueKey, it) }
+        secondary.forEach { byKey.putIfAbsent(it.uniqueKey, it) }
+        return byKey.values.sortedByDescending { it.timestampUtc }
+    }
+
+    private fun HistoricalCommentMatch.toActivityGatherItem(): ActivityGatherItem {
+        val parsed = InstagramUrlParser.parsePostOrCommentUrl(postUrl)
+        val postType = parsed?.postType ?: "p"
+        val canonicalPostUrl = parsed?.canonicalPostUrl ?: postUrl
+        return when (record.kind) {
+            ExtractedItemKind.POST_LIKE -> ActivityGatherItem(
+                uniqueKey = "liked_$shortcode",
+                kind = ActivityGatherKind.LIKED_POST,
+                postUrl = canonicalPostUrl,
+                postShortcode = shortcode,
+                postOwnerUsername = "",
+                postThumbnailUrl = "",
+                postCaptionSnippet = "",
+                commentText = "",
+                commentId = "",
+                referenceUrl = canonicalPostUrl,
+                timestampUtc = if (record.createdAtUtc > 0L) record.createdAtUtc else extractedAtMillis / 1000L,
+                sourceLabel = "بایگانی استخراج‌های قبلی",
+            )
+            ExtractedItemKind.COMMENT_LIKE -> ActivityGatherItem(
+                uniqueKey = "comment_like_${record.targetCommentId.orEmpty()}_${record.itemId}",
+                kind = ActivityGatherKind.COMMENT_LIKE_MADE,
+                postUrl = canonicalPostUrl,
+                postShortcode = shortcode,
+                postOwnerUsername = "",
+                postThumbnailUrl = "",
+                postCaptionSnippet = "",
+                commentText = record.text,
+                commentId = record.targetCommentId.orEmpty(),
+                referenceUrl = record.referenceUrl.ifBlank { canonicalPostUrl },
+                timestampUtc = if (record.createdAtUtc > 0L) record.createdAtUtc else extractedAtMillis / 1000L,
+                sourceLabel = "بایگانی استخراج‌های قبلی",
+            )
+            ExtractedItemKind.COMMENT, ExtractedItemKind.REPLY -> ActivityGatherItem(
+                uniqueKey = "comment_${record.itemId}",
+                kind = ActivityGatherKind.COMMENT_MADE,
+                postUrl = canonicalPostUrl,
+                postShortcode = shortcode,
+                postOwnerUsername = "",
+                postThumbnailUrl = "",
+                postCaptionSnippet = "",
+                commentText = record.text,
+                commentId = record.itemId,
+                referenceUrl = record.referenceUrl.ifBlank {
+                    "https://www.instagram.com/$postType/$shortcode/c/${record.itemId}/"
+                },
+                timestampUtc = if (record.createdAtUtc > 0L) record.createdAtUtc else extractedAtMillis / 1000L,
+                sourceLabel = "بایگانی استخراج‌های قبلی",
+            )
         }
     }
 }

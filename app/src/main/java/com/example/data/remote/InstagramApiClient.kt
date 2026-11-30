@@ -63,6 +63,38 @@ class InstagramApiClient {
         }
     }
 
+    suspend fun refreshAccountSession(account: InstagramAccount): InstagramAccount = withContext(Dispatchers.IO) {
+        var workingCookie = account.sessionCookie
+        var workingCsrf = account.csrfToken
+
+        val homeInfo = runCatching {
+            fetchHomeViewerInfo(cookieHeader = workingCookie, userAgent = WEB_DESKTOP_USER_AGENT)
+        }.getOrNull()
+        if (homeInfo != null) {
+            homeInfo.capturedCookies.forEach { (k, v) ->
+                workingCookie = upsertCookie(workingCookie, k, v)
+            }
+            if (!homeInfo.csrfToken.isNullOrBlank()) {
+                workingCsrf = homeInfo.csrfToken
+                workingCookie = upsertCookie(workingCookie, "csrftoken", workingCsrf)
+            }
+        }
+
+        val hint = WebViewUserHint(
+            userId = account.userId,
+            username = account.username,
+            fullName = account.fullName,
+            profilePicUrl = account.profilePicUrl,
+        )
+        verifySession(
+            cookieHeader = workingCookie,
+            csrfToken = workingCsrf,
+            dsUserId = account.userId,
+            userAgent = WEB_DESKTOP_USER_AGENT,
+            webViewHint = hint,
+        )
+    }
+
     suspend fun verifySession(
         cookieHeader: String,
         csrfToken: String = "",
@@ -126,6 +158,17 @@ class InstagramApiClient {
             }
         }
 
+        fun absorbCapturedCookies(resp: JsonResponseWithCookies?) {
+            if (resp == null) return
+            resp.capturedCookies.forEach { (k, v) ->
+                workingCookie = upsertCookie(workingCookie, k, v)
+            }
+            if (!resp.capturedCsrf.isNullOrBlank()) {
+                cleanCsrf = resp.capturedCsrf
+                workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
+            }
+        }
+
         var resolvedUserId = cleanUserId
         var resolvedUsername = ""
         var resolvedFullName = ""
@@ -143,10 +186,7 @@ class InstagramApiClient {
             null
         }
         if (currentUserResp != null) {
-            if (!currentUserResp.capturedCsrf.isNullOrBlank()) {
-                cleanCsrf = currentUserResp.capturedCsrf
-                workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
-            }
+            absorbCapturedCookies(currentUserResp)
             val u = currentUserResp.json.optJSONObject("user")
             if (u != null) {
                 resolvedUserId = u.optString("pk").ifBlank { u.optString("id") }.ifBlank { resolvedUserId }
@@ -169,10 +209,7 @@ class InstagramApiClient {
                 null
             }
             if (formResp != null) {
-                if (!formResp.capturedCsrf.isNullOrBlank()) {
-                    cleanCsrf = formResp.capturedCsrf
-                    workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
-                }
+                absorbCapturedCookies(formResp)
                 val formData = formResp.json.optJSONObject("form_data")
                 val formUsername = formData?.optString("username").orEmpty()
                 if (formUsername.isNotBlank()) {
@@ -192,6 +229,7 @@ class InstagramApiClient {
                     userAgent = effectiveUa,
                 )
             }.getOrNull()
+            absorbCapturedCookies(profileResp)
             val u = profileResp?.json?.optJSONObject("data")?.optJSONObject("user")
             if (u != null) {
                 if (resolvedUserId.isBlank()) resolvedUserId = u.optString("id")
@@ -219,10 +257,7 @@ class InstagramApiClient {
                     null
                 }
                 if (infoResp != null) {
-                    if (!infoResp.capturedCsrf.isNullOrBlank()) {
-                        cleanCsrf = infoResp.capturedCsrf
-                        workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
-                    }
+                    absorbCapturedCookies(infoResp)
                     val u = infoResp.json.optJSONObject("user")
                     if (u != null) {
                         resolvedUsername = u.optString("username")
@@ -244,6 +279,9 @@ class InstagramApiClient {
                 null
             }
             if (htmlSession != null) {
+                htmlSession.capturedCookies.forEach { (k, v) ->
+                    workingCookie = upsertCookie(workingCookie, k, v)
+                }
                 if (!htmlSession.csrfToken.isNullOrBlank()) {
                     cleanCsrf = htmlSession.csrfToken
                     workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
@@ -767,36 +805,73 @@ class InstagramApiClient {
 
         // Step 3: Comment Likes (if requested)
         if (extractionType.includesCommentLikes && commentTargetsForLikes.isNotEmpty()) {
-            val totalTargets = commentTargetsForLikes.size
-            commentTargetsForLikes.forEachIndexed { idx, targetComment ->
+            val sortedTargets = commentTargetsForLikes.sortedByDescending { it.likeCount }
+            val totalTargets = sortedTargets.size
+            sortedTargets.forEachIndexed { idx, targetComment ->
                 currentCoroutineContext().ensureActive()
                 emitProgress(
                     "در حال استخراج لایک‌های کامنت",
-                    "کامنت ${idx + 1} از $totalTargets (@${targetComment.username})…",
+                    "کامنت ${idx + 1} از $totalTargets (@${targetComment.username} • ${targetComment.likeCount} لایک)…",
                     fraction = (idx + 1).toFloat() / totalTargets.toFloat(),
                 )
                 var maxId: String? = null
                 val seenLikeCursors = HashSet<String>()
                 var likePage = 0
+                var fetchedUsersForThisComment = 0
                 do {
                     currentCoroutineContext().ensureActive()
-                    val likersUrl = buildString {
-                        append("https://www.instagram.com/api/v1/comments/${targetComment.itemId}/likers/")
-                        if (!maxId.isNullOrBlank()) {
-                            append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
+                    val candidateHosts = listOf("www.instagram.com", "i.instagram.com")
+                    var likersJson: JSONObject? = null
+                    for (host in candidateHosts) {
+                        val likersUrl = buildString {
+                            append("https://$host/api/v1/comments/${targetComment.itemId}/likers/")
+                            if (!maxId.isNullOrBlank()) {
+                                append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
+                            }
+                        }
+                        likersJson = try {
+                            executeJsonGet(likersUrl, account.sessionCookie, account.csrfToken)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: InstagramSessionExpiredException) {
+                            throw e
+                        } catch (e: InstagramRateLimitException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (likersJson != null && (likersJson.optJSONArray("users")?.length() ?: 0) > 0) {
+                            break
                         }
                     }
-                    val likersJson = try {
-                        executeJsonGet(likersUrl, account.sessionCookie, account.csrfToken)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: InstagramSessionExpiredException) {
-                        throw e
-                    } catch (e: InstagramRateLimitException) {
-                        throw e
-                    } catch (_: Exception) {
-                        null
-                    } ?: break
+
+                    // GraphQL fallback on page 1 if REST likers endpoints returned empty despite likeCount > 0
+                    if ((likersJson == null || (likersJson.optJSONArray("users")?.length() ?: 0) == 0) &&
+                        likePage == 0 && targetComment.likeCount > 0
+                    ) {
+                        val vars = JSONObject().apply {
+                            put("comment_id", targetComment.itemId)
+                            put("first", 50)
+                        }.toString()
+                        val gqlUrl = "https://www.instagram.com/graphql/query/?query_hash=5f0b1f6281e72053cbc07909c8d154ae&variables=" +
+                            URLEncoder.encode(vars, "UTF-8")
+                        val gqlResp = runCatching {
+                            executeJsonGet(gqlUrl, account.sessionCookie, account.csrfToken)
+                        }.getOrNull()
+                        val edges = gqlResp?.optJSONObject("data")
+                            ?.optJSONObject("comment")
+                            ?.optJSONObject("edge_liked_by")
+                            ?.optJSONArray("edges")
+                        if (edges != null && edges.length() > 0) {
+                            val synthUsers = JSONArray()
+                            for (eIdx in 0 until edges.length()) {
+                                edges.optJSONObject(eIdx)?.optJSONObject("node")?.let { synthUsers.put(it) }
+                            }
+                            likersJson = JSONObject().put("users", synthUsers)
+                        }
+                    }
+
+                    if (likersJson == null) break
                     pagesCompleted++
                     likePage++
 
@@ -833,7 +908,10 @@ class InstagramApiClient {
                                 ),
                             ),
                         )
-                        if (added) commentLikeCount++
+                        if (added) {
+                            commentLikeCount++
+                            fetchedUsersForThisComment++
+                        }
                     }
                     onSnapshotUpdated(records.toList())
                     val nextMax = likersJson.optString("next_max_id").takeIf {
@@ -842,7 +920,11 @@ class InstagramApiClient {
                     maxId = nextMax
                     if (maxId != null) antiBanPause(320L, 580L, pagesCompleted)
                 } while (maxId != null && likePage < 600)
-                antiBanPause(220L, 420L, pagesCompleted)
+                if (fetchedUsersForThisComment > 0) {
+                    antiBanPause(220L, 420L, pagesCompleted)
+                } else {
+                    antiBanPause(120L, 240L, pagesCompleted)
+                }
             }
         }
 
@@ -1027,7 +1109,7 @@ class InstagramApiClient {
         return list
     }
 
-    private fun parseCommentObject(
+    internal fun parseCommentObject(
         obj: JSONObject,
         postType: String,
         shortcode: String,
@@ -1035,16 +1117,23 @@ class InstagramApiClient {
     ): ExtractedRecord? {
         val pk = obj.optString("pk").ifBlank { obj.optString("id") }
         if (pk.isBlank()) return null
-        val user = obj.optJSONObject("user")
-        val uid = user?.optString("pk").orEmpty().ifBlank { obj.optString("user_id") }
+        val user = obj.optJSONObject("user") ?: obj.optJSONObject("owner")
+        val uid = user?.optString("pk").orEmpty()
+            .ifBlank { user?.optString("id").orEmpty() }
+            .ifBlank { obj.optString("user_id") }
         val username = user?.optString("username").orEmpty().ifBlank { "unknown" }
         val fullName = user?.optString("full_name").orEmpty()
         val pic = user?.optString("profile_pic_url").orEmpty()
         val verified = user?.optBoolean("is_verified", false) ?: false
         val text = obj.optString("text")
         val createdAt = obj.optLong("created_at_utc", obj.optLong("created_at", 0L))
-        val likeCount = obj.optInt("comment_like_count", 0)
-        val childCount = obj.optInt("child_comment_count", 0)
+        val likeCount = obj.optInt("comment_like_count", -1).takeIf { it >= 0 }
+            ?: obj.optInt("like_count", -1).takeIf { it >= 0 }
+            ?: obj.optJSONObject("edge_liked_by")?.optInt("count", 0)
+            ?: 0
+        val childCount = obj.optInt("child_comment_count", -1).takeIf { it >= 0 }
+            ?: obj.optJSONObject("edge_threaded_comments")?.optInt("count", 0)
+            ?: 0
         val kind = if (parentCommentId == null) ExtractedItemKind.COMMENT else ExtractedItemKind.REPLY
 
         return ExtractedRecord(
@@ -1091,6 +1180,7 @@ class InstagramApiClient {
     internal data class JsonResponseWithCookies(
         val json: JSONObject,
         val capturedCsrf: String?,
+        val capturedCookies: Map<String, String> = emptyMap(),
     )
 
     private data class HtmlViewerSession(
@@ -1099,6 +1189,7 @@ class InstagramApiClient {
         val fullName: String?,
         val profilePicUrl: String?,
         val csrfToken: String?,
+        val capturedCookies: Map<String, String> = emptyMap(),
     )
 
     private suspend fun fetchHomeViewerInfo(
@@ -1136,12 +1227,8 @@ class InstagramApiClient {
             val html = resp.body?.string().orEmpty()
             if (html.isBlank()) return@use null
 
-            val setCookieCsrf = resp.headers("Set-Cookie").firstNotNullOfOrNull { header ->
-                header.split(";").firstOrNull()?.trim()
-                    ?.takeIf { it.startsWith("csrftoken=") }
-                    ?.substringAfter("csrftoken=")
-                    ?.takeIf { it.isNotBlank() }
-            }
+            val capturedCookies = parseSetCookieMap(resp.headers("Set-Cookie"))
+            val setCookieCsrf = capturedCookies["csrftoken"]
             val htmlCsrf = Regex("\"csrf_token\"\\s*:\\s*\"([^\"]+)\"")
                 .find(html)?.groupValues?.getOrNull(1)
             val csrf = setCookieCsrf ?: htmlCsrf
@@ -1170,14 +1257,57 @@ class InstagramApiClient {
                 fullName = fullName,
                 profilePicUrl = profilePic,
                 csrfToken = csrf,
+                capturedCookies = capturedCookies,
             )
         }
+    }
+
+    private fun parseSetCookieMap(headers: List<String>): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        headers.forEach { header ->
+            val pair = header.split(";").firstOrNull()?.trim().orEmpty()
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val key = pair.substring(0, eq).trim()
+                val value = pair.substring(eq + 1).trim()
+                if (key.isNotBlank() && value.isNotBlank() && value != "\"\"" && value != "deleted") {
+                    map[key] = value
+                }
+            }
+        }
+        return map
     }
 
     private fun decodeJsonEscapes(input: String): String {
         return runCatching {
             JSONObject("{\"v\":\"$input\"}").getString("v")
         }.getOrDefault(input)
+    }
+
+    internal suspend fun executeTextGet(
+        url: String,
+        cookieHeader: String,
+        userAgent: String = WEB_DESKTOP_USER_AGENT,
+    ): Pair<Int, String> {
+        if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
+            throw InstagramApiException("آدرس درخواست نامعتبر است.")
+        }
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", userAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
+            .apply {
+                if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
+            }
+            .build()
+        val resp = try {
+            client.newCall(request).execute()
+        } catch (e: IOException) {
+            throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
+        }
+        return resp.use { it.code to (it.body?.string().orEmpty()) }
     }
 
     internal suspend fun executeJsonGet(
@@ -1234,13 +1364,8 @@ class InstagramApiClient {
             val result = response.use { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
-                val setCookies = resp.headers("Set-Cookie")
-                val capturedCsrf = setCookies.firstNotNullOfOrNull { header ->
-                    header.split(";").firstOrNull()?.trim()
-                        ?.takeIf { it.startsWith("csrftoken=") }
-                        ?.substringAfter("csrftoken=")
-                        ?.takeIf { it.isNotBlank() }
-                }
+                val capturedCookies = parseSetCookieMap(resp.headers("Set-Cookie"))
+                val capturedCsrf = capturedCookies["csrftoken"]
 
                 if (code == 429) {
                     if (attempt < 4) {
@@ -1312,7 +1437,7 @@ class InstagramApiClient {
                     throw InstagramApiException(msg)
                 }
 
-                JsonResponseWithCookies(json, capturedCsrf)
+                JsonResponseWithCookies(json, capturedCsrf, capturedCookies)
             }
 
             if (rateLimited) {

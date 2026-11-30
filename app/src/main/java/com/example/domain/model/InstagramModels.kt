@@ -120,6 +120,8 @@ data class InstagramProfileInfo(
     val isBusiness: Boolean,
     val profilePicUrlHd: String,
     val dateJoinedLabel: String,
+    val formerUsernamesCountLabel: String = "توسط اینستاگرام نمایش داده نشده",
+    val accountCountryLabel: String = "",
 )
 
 data class ExtractedRecord(
@@ -254,3 +256,31 @@ data class TelegramConfig(
     val isConfigured: Boolean
         get() = botToken.isNotBlank() && adminChatId.isNotBlank()
 }
+
+enum class ActivityGatherKind(val labelFa: String) {
+    LIKED_POST("پست لایک‌شده"),
+    COMMENT_MADE("کامنت ثبت‌شده"),
+    COMMENT_LIKE_MADE("لایک کامنت"),
+}
+
+data class ActivityGatherItem(
+    val uniqueKey: String,
+    val kind: ActivityGatherKind,
+    val postUrl: String,
+    val postShortcode: String,
+    val postOwnerUsername: String,
+    val postThumbnailUrl: String,
+    val postCaptionSnippet: String,
+    val commentText: String,
+    val commentId: String,
+    val referenceUrl: String,
+    val timestampUtc: Long,
+    val sourceLabel: String,
+)
+
+data class ActivityGatherReport(
+    val targetProfile: InstagramProfileInfo,
+    val isOwnAccount: Boolean,
+    val scannedPostsCount: Int,
+    val items: List<ActivityGatherItem>,
+)

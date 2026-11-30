@@ -33,6 +33,7 @@ import com.example.ui.screens.DmQueueScreen
 import com.example.ui.screens.ExtractScreen
 import com.example.ui.screens.HashtagMonitorScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.InfoGatherScreen
 import com.example.ui.screens.InstagramAuthScreen
 import com.example.ui.screens.ProfileLookupScreen
 import com.example.ui.screens.ResultsTableScreen
@@ -51,6 +52,7 @@ object AppRoutes {
     const val ROUTE_SEARCH = "search"
     const val ROUTE_ACCOUNTS = "accounts"
     const val ROUTE_PROFILE_LOOKUP = "profile_lookup"
+    const val ROUTE_INFO_GATHER = "info_gather"
     const val ROUTE_DM_QUEUE = "dm_queue"
     const val ROUTE_HASHTAG_MONITOR = "hashtag_monitor"
 }
@@ -86,6 +88,7 @@ fun InstaCommentRoot(
     val account by viewModel.accountState.collectAsStateWithLifecycle()
     val savedAccounts by viewModel.savedAccounts.collectAsStateWithLifecycle()
     val isVerifyingLogin by viewModel.isVerifyingLogin.collectAsStateWithLifecycle()
+    val refreshingAccountUserId by viewModel.refreshingAccountUserId.collectAsStateWithLifecycle()
     val loginError by viewModel.loginError.collectAsStateWithLifecycle()
     val recentBatches by viewModel.recentBatches.collectAsStateWithLifecycle()
     val extractState by viewModel.extractState.collectAsStateWithLifecycle()
@@ -93,6 +96,7 @@ fun InstaCommentRoot(
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val profileLookupState by viewModel.profileLookupState.collectAsStateWithLifecycle()
     val profileSheetState by viewModel.profileSheetState.collectAsStateWithLifecycle()
+    val infoGatherState by viewModel.infoGatherState.collectAsStateWithLifecycle()
 
     val dmUiState by automationViewModel.dmUiState.collectAsStateWithLifecycle()
     val dmPartners by automationViewModel.dmPartners.collectAsStateWithLifecycle()
@@ -252,6 +256,9 @@ fun InstaCommentRoot(
                 onOpenProfileLookup = {
                     navController.navigate(AppRoutes.ROUTE_PROFILE_LOOKUP)
                 },
+                onOpenInfoGather = {
+                    navController.navigate(AppRoutes.ROUTE_INFO_GATHER)
+                },
                 onOpenDmQueue = {
                     navController.navigate(AppRoutes.ROUTE_DM_QUEUE)
                 },
@@ -275,6 +282,7 @@ fun InstaCommentRoot(
                 accounts = savedAccounts,
                 activeUserId = activeAccount.userId,
                 isVerifying = isVerifyingLogin,
+                refreshingUserId = refreshingAccountUserId,
                 loginError = loginError,
                 onClearError = viewModel::clearLoginError,
                 onAddAccountViaWebView = {
@@ -286,6 +294,7 @@ fun InstaCommentRoot(
                     }
                 },
                 onSelectActive = viewModel::selectActiveAccount,
+                onAutoRefreshSession = viewModel::autoRefreshAccountSession,
                 onUpdateSessionViaWebView = { acc ->
                     accountAuthOverlay = AccountAuthOverlay.UpdateExisting(acc.userId)
                 },
@@ -363,6 +372,19 @@ fun InstaCommentRoot(
                 state = profileLookupState,
                 onQueryChange = viewModel::updateProfileLookupQuery,
                 onSubmit = viewModel::submitProfileLookup,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_INFO_GATHER) {
+            InfoGatherScreen(
+                state = infoGatherState,
+                onQueryChange = viewModel::updateInfoGatherQuery,
+                onExtraScopesChange = viewModel::updateInfoGatherExtraScopes,
+                onFilterChange = viewModel::updateInfoGatherFilter,
+                onStartGather = { viewModel.startInfoGather() },
+                onStopGather = viewModel::stopInfoGather,
+                onInspectProfile = viewModel::inspectProfile,
                 onNavigateBack = { navController.popBackStack() },
             )
         }

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonSearch
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
@@ -79,6 +80,7 @@ fun HomeScreen(
     onOpenExtract: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenProfileLookup: () -> Unit,
+    onOpenInfoGather: () -> Unit,
     onOpenDmQueue: () -> Unit,
     onOpenHashtagMonitor: () -> Unit,
     onOpenAccounts: () -> Unit,
@@ -207,8 +209,16 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onBackground,
                         )
                         SecondaryToolCard(
+                            title = "کسب اطلاعات",
+                            subtitle = "یافتن پست‌های لایک‌شده و تمامی کامنت‌های ثبت‌شده یک کاربر با آیدی یا آیدی عددی",
+                            icon = Icons.Rounded.Radar,
+                            accent = EmeraldConnected,
+                            onClick = onOpenInfoGather,
+                            modifier = Modifier.testTag("home_info_gather_card"),
+                        )
+                        SecondaryToolCard(
                             title = "استعلام پیج و آیدی عددی",
-                            subtitle = "تبدیل نام کاربری یا لینک پروفایل به آیدی عددی و بالعکس + سال ساخت، بیو، تماس و آمار پیج",
+                            subtitle = "تبدیل نام کاربری یا لینک پروفایل به آیدی عددی و بالعکس + سال ساخت، تغییر آیدی، بیو، تماس و آمار پیج",
                             icon = Icons.Rounded.PersonSearch,
                             accent = CoralPrimary,
                             onClick = onOpenProfileLookup,

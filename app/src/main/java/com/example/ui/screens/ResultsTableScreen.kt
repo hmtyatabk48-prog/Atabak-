@@ -357,6 +357,17 @@ fun ResultsTableScreen(
                 .padding(innerPadding)
                 .navigationBarsPadding(),
         ) {
+            val commentLikesSum = remember(batch.items) {
+                batch.items
+                    .filter { it.kind == ExtractedItemKind.COMMENT || it.kind == ExtractedItemKind.REPLY }
+                    .sumOf { it.likeCount }
+            }
+            val displayedCommentLikes = if (batch.totalCommentLikes > 0) batch.totalCommentLikes else commentLikesSum
+            val commentLikesLabel = if (batch.totalCommentLikes > 0 || commentLikesSum == 0) {
+                "لایک کامنت"
+            } else {
+                "جمع لایک کامنت"
+            }
             // Compact Summary Strip
             Row(
                 modifier = Modifier
@@ -368,7 +379,7 @@ fun ResultsTableScreen(
                 SummaryBadge("کامنت", batch.totalComments, CoralPrimary, Modifier.weight(1f))
                 SummaryBadge("پاسخ", batch.totalReplies, IndigoSecondary, Modifier.weight(1f))
                 SummaryBadge("لایک پست", batch.totalPostLikes, AmberAccent, Modifier.weight(1f))
-                SummaryBadge("لایک کامنت", batch.totalCommentLikes, Color(0xFF9333EA), Modifier.weight(1f))
+                SummaryBadge(commentLikesLabel, displayedCommentLikes, Color(0xFF9333EA), Modifier.weight(1f))
             }
 
             if (showPostMetaBanner && batch.postMetadata != null) {

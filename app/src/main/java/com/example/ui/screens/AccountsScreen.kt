@@ -88,11 +88,13 @@ fun AccountsScreen(
     accounts: List<InstagramAccount>,
     activeUserId: String?,
     isVerifying: Boolean,
+    refreshingUserId: String?,
     loginError: String?,
     onClearError: () -> Unit,
     onAddAccountViaWebView: () -> Unit,
     onAddAccountViaSessionId: (String) -> Unit,
     onSelectActive: (String) -> Unit,
+    onAutoRefreshSession: (InstagramAccount) -> Unit,
     onUpdateSessionViaWebView: (InstagramAccount) -> Unit,
     onUpdateSessionViaInput: (targetUserId: String, rawSession: String) -> Unit,
     onDeleteAccount: (String) -> Unit,
@@ -313,9 +315,12 @@ fun AccountsScreen(
                     key = { it.userId },
                 ) { account ->
                     val isActive = account.userId == activeUserId
+                    val isRefreshing = refreshingUserId == account.userId
                     AccountItemCard(
                         account = account,
                         isActive = isActive,
+                        isRefreshing = isRefreshing,
+                        isAnyBusy = isVerifying || refreshingUserId != null,
                         onCardClick = {
                             copyAccountSessionId(account)
                             selectedAccount = account
@@ -323,7 +328,7 @@ fun AccountsScreen(
                         onCopyClick = { copyAccountSessionId(account) },
                         onUpdateClick = {
                             onClearError()
-                            accountToUpdate = account
+                            onAutoRefreshSession(account)
                         },
                         onDeleteClick = { accountToDelete = account },
                     )
@@ -338,11 +343,17 @@ fun AccountsScreen(
         AccountDetailDialog(
             account = freshAcc,
             isActive = isActive,
+            isRefreshing = refreshingUserId == freshAcc.userId,
             onDismiss = { selectedAccount = null },
             onCopySessionId = { copyAccountSessionId(freshAcc) },
             onSetActive = {
                 onSelectActive(freshAcc.userId)
                 selectedAccount = null
+            },
+            onAutoRefreshSession = {
+                selectedAccount = null
+                onClearError()
+                onAutoRefreshSession(freshAcc)
             },
             onUpdateSession = {
                 selectedAccount = null
@@ -419,6 +430,8 @@ fun AccountsScreen(
 private fun AccountItemCard(
     account: InstagramAccount,
     isActive: Boolean,
+    isRefreshing: Boolean,
+    isAnyBusy: Boolean,
     onCardClick: () -> Unit,
     onCopyClick: () -> Unit,
     onUpdateClick: () -> Unit,
@@ -539,15 +552,27 @@ private fun AccountItemCard(
                 }
                 OutlinedButton(
                     onClick = onUpdateClick,
+                    enabled = !isAnyBusy,
                     shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("account_auto_refresh_${account.username}"),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "آپدیت سشن آیدی",
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("آپدیت", style = MaterialTheme.typography.labelMedium)
+                    if (isRefreshing) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = CoralPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("در حال آپدیت…", style = MaterialTheme.typography.labelMedium)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "آپدیت خودکار سشن آیدی",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("آپدیت", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
                 IconButton(onClick = onDeleteClick) {
                     Icon(
@@ -565,9 +590,11 @@ private fun AccountItemCard(
 private fun AccountDetailDialog(
     account: InstagramAccount,
     isActive: Boolean,
+    isRefreshing: Boolean,
     onDismiss: () -> Unit,
     onCopySessionId: () -> Unit,
     onSetActive: () -> Unit,
+    onAutoRefreshSession: () -> Unit,
     onUpdateSession: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -646,8 +673,9 @@ private fun AccountDetailDialog(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onUpdateSession,
+                FilledTonalButton(
+                    onClick = onAutoRefreshSession,
+                    enabled = !isRefreshing,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(
@@ -656,7 +684,20 @@ private fun AccountDetailDialog(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("آپدیت سشن آیدی این حساب")
+                    Text("آپدیت خودکار سشن از اینستاگرام")
+                }
+
+                OutlinedButton(
+                    onClick = onUpdateSession,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("تغییر / ورود دستی سشن جدید")
                 }
 
                 TextButton(

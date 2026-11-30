@@ -31,8 +31,10 @@ import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Phone
@@ -461,6 +463,25 @@ fun ProfileInfoDetailsCard(
                     isLtr = false,
                     onCopy = { copyText("تاریخ پیوستن", profile.dateJoinedLabel) },
                 )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                CopyableInfoRow(
+                    icon = Icons.Rounded.History,
+                    label = "تعداد تغییر نام کاربری (آیدی)",
+                    value = profile.formerUsernamesCountLabel,
+                    isLtr = false,
+                    onCopy = { copyText("تعداد تغییر آیدی", profile.formerUsernamesCountLabel) },
+                )
+
+                if (profile.accountCountryLabel.isNotBlank()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    CopyableInfoRow(
+                        icon = Icons.Rounded.LocationOn,
+                        label = "موقعیت / کشور پیج",
+                        value = profile.accountCountryLabel,
+                        isLtr = false,
+                        onCopy = { copyText("موقعیت پیج", profile.accountCountryLabel) },
+                    )
+                }
 
                 if (profile.publicPhone.isNotBlank()) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))

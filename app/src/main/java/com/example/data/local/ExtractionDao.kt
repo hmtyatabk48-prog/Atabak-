@@ -62,6 +62,24 @@ interface ExtractionDao {
         excludeItemId: String,
     ): List<RecordWithBatchRow>
 
+    @Query(
+        """
+        SELECT r.*, b.postUrl, b.shortcode, b.extractedAtMillis
+        FROM extracted_records r
+        INNER JOIN extraction_batches b ON r.batchId = b.batchId
+        WHERE ((:userId != '' AND r.userId = :userId) OR (:username != '' AND LOWER(r.username) = LOWER(:username)))
+        ORDER BY b.extractedAtMillis DESC, r.createdAtUtc DESC
+        LIMIT 500
+        """,
+    )
+    suspend fun findAllUserActivity(
+        userId: String,
+        username: String,
+    ): List<RecordWithBatchRow>
+
+    @Query("SELECT * FROM extraction_batches ORDER BY extractedAtMillis DESC LIMIT :limit")
+    suspend fun getRecentBatchesOnce(limit: Int = 50): List<ExtractionBatchEntity>
+
     @Query("SELECT * FROM extracted_records WHERE parentCommentId = :parentId ORDER BY createdAtUtc ASC")
     suspend fun findRepliesForComment(parentId: String): List<ExtractedRecordEntity>
 
