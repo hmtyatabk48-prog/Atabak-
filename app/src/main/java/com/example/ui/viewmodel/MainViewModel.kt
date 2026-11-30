@@ -8,6 +8,7 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.ExtractionHistoryRepository
 import com.example.data.local.SessionRepository
 import com.example.data.remote.InstagramApiClient
+import com.example.data.remote.InstagramExtendedApiClient
 import com.example.data.remote.InstagramSessionExpiredException
 import com.example.data.remote.WebViewUserHint
 import com.example.domain.model.ExtractedItemKind
@@ -16,7 +17,9 @@ import com.example.domain.model.ExtractionBatch
 import com.example.domain.model.ExtractionProgress
 import com.example.domain.model.ExtractionType
 import com.example.domain.model.InstagramAccount
+import com.example.domain.model.InstagramProfileInfo
 import com.example.domain.model.ParsedInstagramUrl
+import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
 import com.example.util.InstagramUrlParser
 import kotlinx.coroutines.CancellationException
@@ -58,6 +61,8 @@ data class ExtractUiState(
     val urlInput: String = "",
     val urlError: String? = null,
     val parsedUrl: ParsedInstagramUrl? = null,
+    val previewPostMetadata: PostMetadata? = null,
+    val isLoadingPreviewMeta: Boolean = false,
     val step: ExtractStep = ExtractStep.ENTER_URL,
     val selectedType: ExtractionType? = null,
     val progress: ExtractionProgress = ExtractionProgress(
@@ -85,7 +90,25 @@ data class SearchUiState(
     val isSearching: Boolean = false,
     val error: String? = null,
     val result: SearchCommentResult? = null,
+    val postOnlyMetadata: PostMetadata? = null,
+    val postDbBatchCount: Int = 0,
     val recentQueries: List<String> = emptyList(),
+)
+
+data class ProfileLookupUiState(
+    val query: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null,
+    val profile: InstagramProfileInfo? = null,
+    val recentLookups: List<String> = emptyList(),
+)
+
+data class ProfileSheetUiState(
+    val isVisible: Boolean = false,
+    val targetLabel: String = "",
+    val isLoading: Boolean = false,
+    val error: String? = null,
+    val profile: InstagramProfileInfo? = null,
 )
 
 sealed interface UiEvent {
@@ -97,10 +120,10 @@ sealed interface UiEvent {
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val sessionRepository = SessionRepository(application)
-    private val historyRepository = ExtractionHistoryRepository(
-        AppDatabase.getInstance(application).extractionDao(),
-    )
+    private val dao = AppDatabase.getInstance(application).extractionDao()
+    private val historyRepository = ExtractionHistoryRepository(dao)
     private val apiClient = InstagramApiClient()
+    private val extendedApiClient = InstagramExtendedApiClient(apiClient)
 
     private val _isSessionInitialized = MutableStateFlow(false)
     val isSessionInitialized: StateFlow<Boolean> = _isSessionInitialized.asStateFlow()
@@ -154,11 +177,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _searchState = MutableStateFlow(SearchUiState())
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
 
+    private val _profileLookupState = MutableStateFlow(ProfileLookupUiState())
+    val profileLookupState: StateFlow<ProfileLookupUiState> = _profileLookupState.asStateFlow()
+
+    private val _profileSheetState = MutableStateFlow(ProfileSheetUiState())
+    val profileSheetState: StateFlow<ProfileSheetUiState> = _profileSheetState.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var extractionJob: Job? = null
     private var filterJob: Job? = null
+    private var previewMetaJob: Job? = null
     @Volatile
     private var latestSnapshot: List<ExtractedRecord> = emptyList()
 
@@ -293,23 +323,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 parsedUrl = parsed,
                 urlError = null,
                 extractionError = null,
+                previewPostMetadata = null,
+                isLoadingPreviewMeta = true,
                 step = ExtractStep.CHOOSE_MODE,
             )
+        }
+
+        // Automatically extract and show the post's own metadata (Item 7)
+        previewMetaJob?.cancel()
+        val account = accountState.value
+        if (account != null) {
+            previewMetaJob = viewModelScope.launch {
+                val meta = runCatching {
+                    apiClient.fetchPostMetadata(parsed, account)
+                }.getOrNull()
+                _extractState.update {
+                    it.copy(previewPostMetadata = meta, isLoadingPreviewMeta = false)
+                }
+            }
+        } else {
+            _extractState.update { it.copy(isLoadingPreviewMeta = false) }
         }
     }
 
     fun backToUrlStep() {
+        previewMetaJob?.cancel()
         _extractState.update {
             it.copy(
                 step = ExtractStep.ENTER_URL,
                 extractionError = null,
                 sessionExpired = false,
+                isLoadingPreviewMeta = false,
             )
         }
     }
 
     fun resetExtractFlow() {
         extractionJob?.cancel()
+        previewMetaJob?.cancel()
         latestSnapshot = emptyList()
         _extractState.value = ExtractUiState()
     }
@@ -385,6 +436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopAndShowPartialResults() {
         val parsedUrl = _extractState.value.parsedUrl ?: return
         val type = _extractState.value.selectedType ?: ExtractionType.COMMENTS_ONLY
+        val previewMeta = _extractState.value.previewPostMetadata
         val snapshot = latestSnapshot
         extractionJob?.cancel()
         if (snapshot.isEmpty()) {
@@ -402,7 +454,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 postUrl = parsedUrl.canonicalPostUrl,
                 postType = parsedUrl.postType,
                 shortcode = parsedUrl.shortcode,
-                mediaId = parsedUrl.mediaId,
+                mediaId = previewMeta?.mediaId?.ifBlank { parsedUrl.mediaId } ?: parsedUrl.mediaId,
                 extractionType = type,
                 extractedAtMillis = System.currentTimeMillis(),
                 totalComments = snapshot.count { it.kind == ExtractedItemKind.COMMENT },
@@ -410,6 +462,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 totalPostLikes = snapshot.count { it.kind == ExtractedItemKind.POST_LIKE },
                 totalCommentLikes = snapshot.count { it.kind == ExtractedItemKind.COMMENT_LIKE },
                 items = snapshot,
+                postMetadata = previewMeta,
             )
             historyRepository.saveBatch(batch)
             setActiveBatch(batch)
@@ -548,6 +601,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ===================== Search (Comment + Post + Full DB History Check) =====================
+
     fun updateSearchQuery(query: String) {
         _searchState.update { it.copy(query = query, error = null) }
     }
@@ -559,7 +614,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (raw.isEmpty()) {
             _searchState.update {
-                it.copy(error = "لطفاً لینک کامل کامنت یا شناسه عددی کامنت را وارد کنید.")
+                it.copy(error = "لطفاً لینک پست، لینک کامنت یا شناسه عددی کامنت را وارد کنید.")
             }
             return
         }
@@ -571,78 +626,269 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> null
         }
 
+        // Case A: Post URL without /c/... -> Extract and display Post Metadata directly (Item 7)
+        if (parsed != null && targetCommentId == null) {
+            viewModelScope.launch {
+                _searchState.update {
+                    it.copy(
+                        isSearching = true,
+                        error = null,
+                        result = null,
+                        postOnlyMetadata = null,
+                        postDbBatchCount = 0,
+                        recentQueries = (listOf(raw) + it.recentQueries).distinct().take(6),
+                    )
+                }
+                val savedBatchesCount = withContext(Dispatchers.IO) {
+                    dao.getBatchesByShortcode(parsed.shortcode).size
+                }
+                val cachedMeta = withContext(Dispatchers.IO) {
+                    historyRepository.findSavedPostMetadataByShortcode(parsed.shortcode)
+                }
+                val account = accountState.value
+                if (account == null) {
+                    if (cachedMeta != null) {
+                        _searchState.update {
+                            it.copy(
+                                isSearching = false,
+                                postOnlyMetadata = cachedMeta,
+                                postDbBatchCount = savedBatchesCount,
+                            )
+                        }
+                    } else {
+                        _searchState.update {
+                            it.copy(
+                                isSearching = false,
+                                error = "برای دریافت مشخصات آنلاین پست ابتدا به حساب خود متصل شوید.",
+                            )
+                        }
+                    }
+                    return@launch
+                }
+                try {
+                    val liveMeta = apiClient.fetchPostMetadata(parsed, account)
+                    _searchState.update {
+                        it.copy(
+                            isSearching = false,
+                            postOnlyMetadata = liveMeta,
+                            postDbBatchCount = savedBatchesCount,
+                        )
+                    }
+                } catch (e: Exception) {
+                    if (cachedMeta != null) {
+                        _searchState.update {
+                            it.copy(
+                                isSearching = false,
+                                postOnlyMetadata = cachedMeta,
+                                postDbBatchCount = savedBatchesCount,
+                            )
+                        }
+                    } else {
+                        _searchState.update {
+                            it.copy(
+                                isSearching = false,
+                                error = e.message ?: "خطا در دریافت اطلاعات پست",
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         if (targetCommentId == null) {
             _searchState.update {
                 it.copy(
-                    error = "فرمت ورودی معتبر نیست! نمونه لینک: https://www.instagram.com/p/DdURPsZsMYj/c/18116096213055905 یا شناسه عددی مثل 18116096213055905",
+                    error = "فرمت ورودی معتبر نیست! لینک پست، لینک کامنت (/p/.../c/ID) یا شناسه عددی کامنت را وارد کنید.",
                 )
             }
             return
         }
 
+        // Case B: Comment URL or standalone Comment ID
         viewModelScope.launch {
             _searchState.update {
                 it.copy(
                     isSearching = true,
                     error = null,
                     result = null,
+                    postOnlyMetadata = null,
+                    postDbBatchCount = 0,
                     recentQueries = (listOf(raw) + it.recentQueries).distinct().take(6),
                 )
             }
 
-            // 1. Check local Room extraction history first for instant match
+            // Always inspect full local DB for any previous matches of this comment ID
             val localMatch = withContext(Dispatchers.IO) {
                 historyRepository.findLocalComment(targetCommentId)
             }
-            if (localMatch != null) {
-                _searchState.update { it.copy(isSearching = false, result = localMatch) }
-                return@launch
+            val dbExactMatches = withContext(Dispatchers.IO) {
+                historyRepository.findAllDatabaseMatchesForComment(targetCommentId)
             }
 
-            // 2. If a post shortcode is present in the URL, query Instagram live
+            // If a post shortcode URL is provided, fetch LIVE comment + live PostMetadata AND attach DB history!
             if (parsed != null) {
                 val account = accountState.value
-                if (account == null) {
-                    _searchState.update {
-                        it.copy(
-                            isSearching = false,
-                            error = "برای جستجوی آنلاین در اینستاگرام ابتدا به حساب خود متصل شوید.",
-                        )
-                    }
-                    return@launch
-                }
-                try {
-                    val liveMatch = apiClient.searchCommentLive(parsed, targetCommentId, account)
-                    if (liveMatch != null) {
-                        _searchState.update { it.copy(isSearching = false, result = liveMatch) }
-                    } else {
+                if (account != null) {
+                    try {
+                        val liveMatch = apiClient.searchCommentLive(parsed, targetCommentId, account)
+                        if (liveMatch != null) {
+                            val userHistory = withContext(Dispatchers.IO) {
+                                historyRepository.findUserHistoryMatches(
+                                    userId = liveMatch.targetComment.userId,
+                                    username = liveMatch.targetComment.username,
+                                    excludeItemId = liveMatch.targetComment.itemId,
+                                )
+                            }
+                            _searchState.update {
+                                it.copy(
+                                    isSearching = false,
+                                    result = liveMatch.copy(
+                                        databaseMatches = dbExactMatches,
+                                        userHistoryMatches = userHistory,
+                                    ),
+                                )
+                            }
+                            return@launch
+                        }
+                    } catch (e: InstagramSessionExpiredException) {
+                        if (localMatch != null) {
+                            _searchState.update { it.copy(isSearching = false, result = localMatch) }
+                            return@launch
+                        }
                         _searchState.update {
                             it.copy(
                                 isSearching = false,
-                                error = "کامنت با شناسه $targetCommentId در این پست یافت نشد (ممکن است حذف شده یا در صفحه‌های انتهایی باشد).",
+                                error = e.message ?: "نشست اینستاگرام منقضی شده است.",
                             )
                         }
-                    }
-                } catch (e: InstagramSessionExpiredException) {
-                    _searchState.update {
-                        it.copy(
-                            isSearching = false,
-                            error = e.message ?: "نشست اینستاگرام منقضی شده است.",
-                        )
-                    }
-                } catch (e: Exception) {
-                    _searchState.update {
-                        it.copy(
-                            isSearching = false,
-                            error = e.message ?: "خطا در جستجوی کامنت از اینستاگرام",
-                        )
+                        return@launch
+                    } catch (e: Exception) {
+                        if (localMatch != null) {
+                            _searchState.update { it.copy(isSearching = false, result = localMatch) }
+                            return@launch
+                        }
+                        _searchState.update {
+                            it.copy(
+                                isSearching = false,
+                                error = e.message ?: "خطا در جستجوی کامنت از اینستاگرام",
+                            )
+                        }
+                        return@launch
                     }
                 }
-            } else {
+            }
+
+            if (localMatch != null) {
+                // Enrich with live post metadata if available and account connected
+                val enrichedMeta = if (localMatch.postMetadata == null && parsed != null && accountState.value != null) {
+                    runCatching { apiClient.fetchPostMetadata(parsed, accountState.value!!) }.getOrNull()
+                } else {
+                    localMatch.postMetadata
+                }
                 _searchState.update {
                     it.copy(
                         isSearching = false,
-                        error = "کامنت با شناسه $targetCommentId در استخراج‌های ذخیره‌شده یافت نشد. برای جستجوی آنلاین در اینستاگرام، لینک کامل کامنت (شامل آدرس پست و /c/شناسه) را وارد کنید.",
+                        result = localMatch.copy(postMetadata = enrichedMeta),
+                    )
+                }
+                return@launch
+            }
+
+            _searchState.update {
+                it.copy(
+                    isSearching = false,
+                    error = if (parsed != null) {
+                        if (accountState.value == null) {
+                            "برای جستجوی آنلاین در اینستاگرام ابتدا به حساب خود متصل شوید."
+                        } else {
+                            "کامنت با شناسه $targetCommentId در این پست یافت نشد (ممکن است حذف شده یا در صفحه‌های انتهایی باشد)."
+                        }
+                    } else {
+                        "کامنت با شناسه $targetCommentId در دیتابیس استخراج‌های قبلی یافت نشد. برای جستجوی آنلاین از اینستاگرام، لینک کامل کامنت را وارد کنید."
+                    },
+                )
+            }
+        }
+    }
+
+    // ===================== Profile Info Extraction & ID Lookup =====================
+
+    fun inspectProfile(usernameOrId: String) {
+        val clean = usernameOrId.trim()
+        if (clean.isBlank()) return
+        val account = accountState.value
+        if (account == null) {
+            viewModelScope.launch { _events.emit(UiEvent.ShowMessage("ابتدا به حساب اینستاگرام متصل شوید.")) }
+            return
+        }
+        _profileSheetState.value = ProfileSheetUiState(
+            isVisible = true,
+            targetLabel = clean,
+            isLoading = true,
+        )
+        viewModelScope.launch {
+            try {
+                val info = extendedApiClient.fetchUserProfile(clean, account)
+                _profileSheetState.update {
+                    it.copy(isLoading = false, profile = info, error = null)
+                }
+            } catch (e: Exception) {
+                _profileSheetState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = e.message ?: "خطا در استخراج اطلاعات صفحه",
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissProfileSheet() {
+        _profileSheetState.value = ProfileSheetUiState(isVisible = false)
+    }
+
+    fun updateProfileLookupQuery(query: String) {
+        _profileLookupState.update { it.copy(query = query, error = null) }
+    }
+
+    fun submitProfileLookup(overrideQuery: String? = null) {
+        val raw = (overrideQuery ?: _profileLookupState.value.query).trim()
+        if (overrideQuery != null) {
+            _profileLookupState.update { it.copy(query = raw) }
+        }
+        if (raw.isEmpty()) {
+            _profileLookupState.update {
+                it.copy(error = "آیدی عددی، نام کاربری یا لینک پروفایل اینستاگرام را وارد کنید.")
+            }
+            return
+        }
+        val account = accountState.value
+        if (account == null) {
+            _profileLookupState.update {
+                it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _profileLookupState.update {
+                it.copy(
+                    isLoading = true,
+                    error = null,
+                    profile = null,
+                    recentLookups = (listOf(raw) + it.recentLookups).distinct().take(6),
+                )
+            }
+            try {
+                val info = extendedApiClient.fetchUserProfile(raw, account)
+                _profileLookupState.update {
+                    it.copy(isLoading = false, profile = info, error = null)
+                }
+            } catch (e: Exception) {
+                _profileLookupState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = e.message ?: "خطا در دریافت مشخصات کاربر",
                     )
                 }
             }

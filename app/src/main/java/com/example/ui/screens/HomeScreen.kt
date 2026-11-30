@@ -29,7 +29,10 @@ import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.ManageSearch
+import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PersonSearch
+import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -75,6 +78,9 @@ fun HomeScreen(
     recentBatches: List<ExtractionBatch>,
     onOpenExtract: () -> Unit,
     onOpenSearch: () -> Unit,
+    onOpenProfileLookup: () -> Unit,
+    onOpenDmQueue: () -> Unit,
+    onOpenHashtagMonitor: () -> Unit,
     onOpenAccounts: () -> Unit,
     onOpenBatch: (String) -> Unit,
     onDeleteBatch: (String) -> Unit,
@@ -188,6 +194,42 @@ fun HomeScreen(
                                 )
                             }
                         }
+                    }
+                }
+
+                // Specialized Tools Section
+                item(key = "advanced_tools") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "ابزارهای پیشرفته و خودکارسازی",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        SecondaryToolCard(
+                            title = "استعلام پیج و آیدی عددی",
+                            subtitle = "تبدیل نام کاربری یا لینک پروفایل به آیدی عددی و بالعکس + سال ساخت، بیو، تماس و آمار پیج",
+                            icon = Icons.Rounded.PersonSearch,
+                            accent = CoralPrimary,
+                            onClick = onOpenProfileLookup,
+                            modifier = Modifier.testTag("home_profile_lookup_card"),
+                        )
+                        SecondaryToolCard(
+                            title = "دستیار صف دایرکت",
+                            subtitle = "ارسال کد تأیید به یک یا چند پیج و استخراج نوبتی (صف) پست‌های ارسالی در پیوی",
+                            icon = Icons.Rounded.MarkChatRead,
+                            accent = IndigoSecondary,
+                            onClick = onOpenDmQueue,
+                            modifier = Modifier.testTag("home_dm_queue_card"),
+                        )
+                        SecondaryToolCard(
+                            title = "مانیتورینگ هشتگ (RSS Feed)",
+                            subtitle = "ساخت فید RSS هشتگ، بروزرسانی هر ۲ ساعت و ارسال پست‌های جدید به ربات تلگرام",
+                            icon = Icons.Rounded.RssFeed,
+                            accent = AmberAccent,
+                            onClick = onOpenHashtagMonitor,
+                            modifier = Modifier.testTag("home_hashtag_monitor_card"),
+                        )
                     }
                 }
 
@@ -564,6 +606,63 @@ private fun HistoryBatchCard(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "حذف سابقه استخراج",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecondaryToolCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = accent,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

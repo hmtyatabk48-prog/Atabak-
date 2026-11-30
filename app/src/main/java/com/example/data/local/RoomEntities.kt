@@ -18,6 +18,7 @@ data class ExtractionBatchEntity(
     val totalReplies: Int,
     val totalPostLikes: Int,
     val totalCommentLikes: Int,
+    val postMetadataJson: String = "",
 )
 
 @Entity(
@@ -54,4 +55,72 @@ data class ExtractedRecordEntity(
     val likeCount: Int,
     val replyCount: Int,
     val referenceUrl: String,
+)
+
+@Entity(tableName = "paired_dm_partners")
+data class PairedDmPartnerEntity(
+    @PrimaryKey val userId: String,
+    val username: String,
+    val fullName: String,
+    val profilePicUrl: String,
+    val pairingCode: String,
+    val isVerified: Boolean,
+    val dmSent: Boolean,
+    val threadId: String,
+    val lastSeenItemId: String,
+    val createdAtMillis: Long,
+)
+
+@Entity(
+    tableName = "extraction_queue",
+    indices = [
+        Index(value = ["dmItemId", "shortcode"], unique = true),
+    ],
+)
+data class ExtractionQueueEntity(
+    @PrimaryKey val queueId: String,
+    val postUrl: String,
+    val postType: String,
+    val shortcode: String,
+    val sourceUsername: String,
+    val dmItemId: String,
+    val extractionTypeName: String,
+    val statusName: String,
+    val resultBatchId: String?,
+    val errorMessage: String?,
+    val createdAtMillis: Long,
+    val completedAtMillis: Long?,
+)
+
+@Entity(tableName = "monitored_hashtags")
+data class MonitoredHashtagEntity(
+    @PrimaryKey val tagName: String,
+    val isActive: Boolean,
+    val lastCheckedMillis: Long,
+    val totalPostsFound: Int,
+    val createdAtMillis: Long,
+)
+
+@Entity(
+    tableName = "hashtag_posts",
+    indices = [
+        Index(value = ["tagName"]),
+    ],
+)
+data class HashtagPostEntity(
+    @PrimaryKey val id: String,
+    val tagName: String,
+    val mediaId: String,
+    val shortcode: String,
+    val postUrl: String,
+    val ownerUsername: String,
+    val ownerFullName: String,
+    val caption: String,
+    val thumbnailUrl: String,
+    val takenAtUtc: Long,
+    val likeCount: Int,
+    val commentCount: Int,
+    val discoveredAtMillis: Long,
+    val isNew: Boolean,
+    val sentToTelegram: Boolean,
 )

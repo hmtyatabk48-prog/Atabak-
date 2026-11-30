@@ -4,10 +4,12 @@ import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
 import com.example.domain.model.ExtractionType
+import com.example.domain.model.HashtagPost
 import com.example.domain.model.InstagramAccount
 import com.example.util.ExcelXlsxExporter
 import com.example.util.HtmlReportExporter
 import com.example.util.JsonExporter
+import com.example.util.RssFeedExporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -123,5 +125,35 @@ class ReportExportersTest {
             connectedAtMillis = 0L,
         )
         assertEquals("123%3Axyz%3A27", acc.extractSessionId())
+    }
+
+    @Test
+    fun rssFeedExporter_generatesValidRss20XmlAndEscapesSpecialChars() {
+        val posts = listOf(
+            HashtagPost(
+                id = "t1",
+                tagName = "tehran",
+                mediaId = "999",
+                shortcode = "DdURPsZsMYj",
+                postUrl = "https://www.instagram.com/p/DdURPsZsMYj/",
+                ownerUsername = "ali_dev",
+                ownerFullName = "علی توسعه‌دهنده",
+                caption = "تست <بزرگ> & \"کوتیشن\"",
+                thumbnailUrl = "https://example.com/pic.jpg",
+                takenAtUtc = 1735689600L,
+                likeCount = 42,
+                commentCount = 7,
+                discoveredAtMillis = 1735689600000L,
+                isNew = true,
+                sentToTelegram = false,
+            ),
+        )
+        val xml = RssFeedExporter.toRssXml("tehran", posts)
+        assertTrue(xml.contains("<rss version=\"2.0\""))
+        assertTrue(xml.contains("<channel>"))
+        assertTrue(xml.contains("<ttl>120</ttl>"))
+        assertTrue(xml.contains("<item>"))
+        assertTrue(xml.contains("https://www.instagram.com/p/DdURPsZsMYj/"))
+        assertTrue(xml.contains("&lt;بزرگ&gt; &amp;"))
     }
 }

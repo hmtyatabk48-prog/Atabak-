@@ -26,15 +26,21 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ui.components.ProfileInfoDialog
 import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.ConnectScreen
+import com.example.ui.screens.DmQueueScreen
 import com.example.ui.screens.ExtractScreen
+import com.example.ui.screens.HashtagMonitorScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InstagramAuthScreen
+import com.example.ui.screens.ProfileLookupScreen
 import com.example.ui.screens.ResultsTableScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.InstaCommentTheme
+import com.example.ui.viewmodel.AutomationUiEvent
+import com.example.ui.viewmodel.AutomationViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.UiEvent
 
@@ -44,6 +50,9 @@ object AppRoutes {
     const val ROUTE_RESULTS = "results"
     const val ROUTE_SEARCH = "search"
     const val ROUTE_ACCOUNTS = "accounts"
+    const val ROUTE_PROFILE_LOOKUP = "profile_lookup"
+    const val ROUTE_DM_QUEUE = "dm_queue"
+    const val ROUTE_HASHTAG_MONITOR = "hashtag_monitor"
 }
 
 private sealed interface AccountAuthOverlay {
@@ -69,7 +78,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
+fun InstaCommentRoot(
+    viewModel: MainViewModel = viewModel(),
+    automationViewModel: AutomationViewModel = viewModel(),
+) {
     val isSessionInitialized by viewModel.isSessionInitialized.collectAsStateWithLifecycle()
     val account by viewModel.accountState.collectAsStateWithLifecycle()
     val savedAccounts by viewModel.savedAccounts.collectAsStateWithLifecycle()
@@ -79,6 +91,15 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
     val extractState by viewModel.extractState.collectAsStateWithLifecycle()
     val resultsState by viewModel.resultsState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val profileLookupState by viewModel.profileLookupState.collectAsStateWithLifecycle()
+    val profileSheetState by viewModel.profileSheetState.collectAsStateWithLifecycle()
+
+    val dmUiState by automationViewModel.dmUiState.collectAsStateWithLifecycle()
+    val dmPartners by automationViewModel.dmPartners.collectAsStateWithLifecycle()
+    val queueItems by automationViewModel.queueItems.collectAsStateWithLifecycle()
+    val hashtagUiState by automationViewModel.hashtagUiState.collectAsStateWithLifecycle()
+    val monitoredHashtags by automationViewModel.monitoredHashtags.collectAsStateWithLifecycle()
+    val hashtagPosts by automationViewModel.hashtagPosts.collectAsStateWithLifecycle()
 
     if (!isSessionInitialized) {
         Box(
@@ -165,6 +186,19 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(automationViewModel) {
+        automationViewModel.events.collect { event ->
+            when (event) {
+                is AutomationUiEvent.ShowMessage -> {
+                    Toast.makeText(context, event.message, Toast.LENGTH_SHORT).show()
+                }
+                is AutomationUiEvent.OpenBatchResults -> {
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/${event.batchId}")
+                }
+            }
+        }
+    }
+
     val currentOverlay = accountAuthOverlay
     if (currentOverlay != null) {
         val replaceUserId = (currentOverlay as? AccountAuthOverlay.UpdateExisting)?.userId
@@ -214,6 +248,15 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                 },
                 onOpenSearch = {
                     navController.navigate(AppRoutes.ROUTE_SEARCH)
+                },
+                onOpenProfileLookup = {
+                    navController.navigate(AppRoutes.ROUTE_PROFILE_LOOKUP)
+                },
+                onOpenDmQueue = {
+                    navController.navigate(AppRoutes.ROUTE_DM_QUEUE)
+                },
+                onOpenHashtagMonitor = {
+                    navController.navigate(AppRoutes.ROUTE_HASHTAG_MONITOR)
                 },
                 onOpenAccounts = {
                     viewModel.clearLoginError()
@@ -271,6 +314,7 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                     extractState.selectedType?.let { viewModel.startExtraction(it) }
                 },
                 onReconnect = viewModel::disconnectAccount,
+                onInspectProfile = viewModel::inspectProfile,
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -296,6 +340,7 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                     navController.navigate(AppRoutes.ROUTE_SEARCH)
                     viewModel.performSearch(url)
                 },
+                onInspectProfile = viewModel::inspectProfile,
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -305,8 +350,73 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                 state = searchState,
                 onQueryChange = viewModel::updateSearchQuery,
                 onSearchSubmit = viewModel::performSearch,
+                onInspectProfile = viewModel::inspectProfile,
+                onOpenBatch = { batchId ->
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
+                },
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_PROFILE_LOOKUP) {
+            ProfileLookupScreen(
+                state = profileLookupState,
+                onQueryChange = viewModel::updateProfileLookupQuery,
+                onSubmit = viewModel::submitProfileLookup,
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_DM_QUEUE) {
+            DmQueueScreen(
+                state = dmUiState,
+                partners = dmPartners,
+                queueItems = queueItems,
+                onUsernamesChange = automationViewModel::updateDmUsernamesInput,
+                onPairSubmit = automationViewModel::pairUsernamesFromInput,
+                onConfirmPartner = automationViewModel::confirmPartnerVerified,
+                onDeletePartner = automationViewModel::deletePartner,
+                onScanInbox = { automationViewModel.scanDmInboxAndEnqueue(autoStartQueue = true) },
+                onManualPostUrlChange = automationViewModel::updateManualQueueUrl,
+                onManualEnqueue = automationViewModel::enqueueManualPostUrl,
+                onSelectExtractionType = automationViewModel::updateQueueExtractionType,
+                onStartQueue = automationViewModel::startQueueProcessing,
+                onPauseQueue = automationViewModel::pauseQueueProcessing,
+                onRetryItem = automationViewModel::retryQueueItem,
+                onDeleteQueueItem = automationViewModel::deleteQueueItem,
+                onClearCompleted = automationViewModel::clearCompletedQueueItems,
+                onOpenBatchResults = { batchId ->
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
+                },
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_HASHTAG_MONITOR) {
+            HashtagMonitorScreen(
+                state = hashtagUiState,
+                monitoredTags = monitoredHashtags,
+                discoveredPosts = hashtagPosts,
+                onSearchInputChange = automationViewModel::updateHashtagSearchInput,
+                onSearchPreview = automationViewModel::searchHashtagPreview,
+                onConfirmMonitorTag = automationViewModel::confirmAndMonitorPreviewTag,
+                onOpenRss = automationViewModel::openRssForTag,
+                onCloseRss = automationViewModel::closeRssPreview,
+                onToggleActive = automationViewModel::toggleHashtagActive,
+                onDeleteTag = automationViewModel::deleteMonitoredHashtag,
+                onRefreshNow = automationViewModel::refreshMonitoredHashtagsNow,
+                onTelegramTokenChange = { automationViewModel.updateTelegramFields(token = it) },
+                onTelegramChatIdChange = { automationViewModel.updateTelegramFields(chatId = it) },
+                onTelegramEnabledChange = { automationViewModel.updateTelegramFields(enabled = it) },
+                onSaveAndTestTelegram = automationViewModel::saveAndTestTelegram,
+                onInspectOwner = viewModel::inspectProfile,
                 onNavigateBack = { navController.popBackStack() },
             )
         }
     }
+
+    ProfileInfoDialog(
+        state = profileSheetState,
+        onDismiss = viewModel::dismissProfileSheet,
+    )
 }

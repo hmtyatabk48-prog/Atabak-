@@ -1,0 +1,731 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AppDatabase
+import com.example.data.local.AutomationRepository
+import com.example.data.local.ExtractionHistoryRepository
+import com.example.data.local.SessionRepository
+import com.example.data.remote.InstagramApiClient
+import com.example.data.remote.InstagramExtendedApiClient
+import com.example.data.remote.InstagramRateLimitException
+import com.example.data.remote.InstagramSessionExpiredException
+import com.example.domain.model.ExtractionQueueItem
+import com.example.domain.model.ExtractionType
+import com.example.domain.model.HashtagPost
+import com.example.domain.model.InstagramAccount
+import com.example.domain.model.MonitoredHashtag
+import com.example.domain.model.PairedDmPartner
+import com.example.domain.model.QueueItemStatus
+import com.example.domain.model.TelegramConfig
+import com.example.util.InstagramUrlParser
+import com.example.util.RssFeedExporter
+import com.example.worker.HashtagMonitorScheduler
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+import kotlin.random.Random
+
+data class DmQueueUiState(
+    val usernamesInput: String = "",
+    val manualPostUrlInput: String = "",
+    val selectedExtractionType: ExtractionType = ExtractionType.COMMENTS_ONLY,
+    val isPairing: Boolean = false,
+    val isScanningInbox: Boolean = false,
+    val isQueueRunning: Boolean = false,
+    val activeQueueStatusText: String = "",
+    val error: String? = null,
+    val statusBanner: String? = null,
+)
+
+data class HashtagMonitorUiState(
+    val searchInput: String = "",
+    val isSearchingTag: Boolean = false,
+    val isRefreshingAll: Boolean = false,
+    val previewTag: String = "",
+    val previewPosts: List<HashtagPost> = emptyList(),
+    val selectedRssTag: String? = null,
+    val rssXmlPreview: String = "",
+    val botTokenInput: String = "",
+    val adminChatIdInput: String = "",
+    val telegramEnabled: Boolean = false,
+    val isTestingTelegram: Boolean = false,
+    val error: String? = null,
+    val statusMessage: String? = null,
+)
+
+sealed interface AutomationUiEvent {
+    data class ShowMessage(val message: String) : AutomationUiEvent
+    data class OpenBatchResults(val batchId: String) : AutomationUiEvent
+}
+
+class AutomationViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val db = AppDatabase.getInstance(application)
+    private val dao = db.extractionDao()
+    private val sessionRepository = SessionRepository(application)
+    private val historyRepository = ExtractionHistoryRepository(dao)
+    private val automationRepo = AutomationRepository(application, dao)
+    private val coreApi = InstagramApiClient()
+    private val extendedApi = InstagramExtendedApiClient(coreApi)
+
+    val dmPartners: StateFlow<List<PairedDmPartner>> = automationRepo.dmPartnersFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val queueItems: StateFlow<List<ExtractionQueueItem>> = automationRepo.queueItemsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val monitoredHashtags: StateFlow<List<MonitoredHashtag>> = automationRepo.monitoredHashtagsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val hashtagPosts: StateFlow<List<HashtagPost>> = automationRepo.allHashtagPostsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val telegramConfig: StateFlow<TelegramConfig> = automationRepo.telegramConfigFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TelegramConfig())
+
+    private val _dmUiState = MutableStateFlow(DmQueueUiState())
+    val dmUiState: StateFlow<DmQueueUiState> = _dmUiState.asStateFlow()
+
+    private val _hashtagUiState = MutableStateFlow(HashtagMonitorUiState())
+    val hashtagUiState: StateFlow<HashtagMonitorUiState> = _hashtagUiState.asStateFlow()
+
+    private val _events = MutableSharedFlow<AutomationUiEvent>()
+    val events: SharedFlow<AutomationUiEvent> = _events.asSharedFlow()
+
+    private var queueProcessorJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            automationRepo.resetStuckRunningQueueItems()
+            val cfg = automationRepo.getTelegramConfig()
+            _hashtagUiState.update {
+                it.copy(
+                    botTokenInput = cfg.botToken,
+                    adminChatIdInput = cfg.adminChatId,
+                    telegramEnabled = cfg.isEnabled,
+                )
+            }
+            val activeTags = automationRepo.getActiveMonitoredHashtags()
+            if (activeTags.isNotEmpty()) {
+                HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+            }
+        }
+    }
+
+    private suspend fun requireActiveAccount(): InstagramAccount? {
+        return sessionRepository.accountFlow.first()
+    }
+
+    // ===================== DM Pairing & FIFO Queue =====================
+
+    fun updateDmUsernamesInput(value: String) {
+        _dmUiState.update { it.copy(usernamesInput = value, error = null) }
+    }
+
+    fun updateManualQueueUrl(value: String) {
+        _dmUiState.update { it.copy(manualPostUrlInput = value, error = null) }
+    }
+
+    fun updateQueueExtractionType(type: ExtractionType) {
+        _dmUiState.update { it.copy(selectedExtractionType = type) }
+    }
+
+    fun pairUsernamesFromInput() {
+        val raw = _dmUiState.value.usernamesInput.trim()
+        if (raw.isBlank()) {
+            _dmUiState.update { it.copy(error = "حداقل یک نام کاربری یا لینک پیج اینستاگرام وارد کنید.") }
+            return
+        }
+        val tokens = raw.split(',', '،', '\n', ' ')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _dmUiState.update { it.copy(isPairing = true, error = null, statusBanner = null) }
+            var addedCount = 0
+            var dmSentCount = 0
+            val failures = mutableListOf<String>()
+
+            for ((idx, token) in tokens.withIndex()) {
+                try {
+                    val profile = extendedApi.fetchUserProfile(token, account)
+                    val code = "IC-${Random.nextInt(100000, 999999)}"
+                    val dmText = "کد اتصال هوشمند اینستاکامینت: $code\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
+                    val sendRes = extendedApi.sendDirectMessageToUser(profile.userId, dmText, account)
+                    if (sendRes.sent) dmSentCount++
+
+                    automationRepo.upsertDmPartner(
+                        PairedDmPartner(
+                            userId = profile.userId,
+                            username = profile.username,
+                            fullName = profile.fullName,
+                            profilePicUrl = profile.profilePicUrlHd,
+                            pairingCode = code,
+                            isVerified = false,
+                            dmSent = sendRes.sent,
+                            threadId = sendRes.threadId,
+                            lastSeenItemId = "",
+                            createdAtMillis = System.currentTimeMillis(),
+                        ),
+                    )
+                    addedCount++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures.add("$token: ${e.message ?: "خطا"}")
+                }
+                if (idx < tokens.lastIndex) delay(1200L)
+            }
+
+            val banner = when {
+                addedCount > 0 && dmSentCount == addedCount ->
+                    "$addedCount حساب ثبت شد و کد تأیید به دایرکت آن‌ها ارسال گردید."
+                addedCount > 0 ->
+                    "$addedCount حساب ثبت شد (ارسال خودکار برای $dmSentCount مورد انجام شد؛ برای بقیه کد را کپی و در پیوی بفرستید)."
+                else -> null
+            }
+            _dmUiState.update {
+                it.copy(
+                    isPairing = false,
+                    usernamesInput = if (addedCount > 0 && failures.isEmpty()) "" else it.usernamesInput,
+                    statusBanner = banner,
+                    error = if (failures.isNotEmpty()) failures.joinToString("\n") else null,
+                )
+            }
+        }
+    }
+
+    fun confirmPartnerVerified(partner: PairedDmPartner) {
+        viewModelScope.launch {
+            automationRepo.upsertDmPartner(partner.copy(isVerified = true))
+            _events.emit(AutomationUiEvent.ShowMessage("جفت‌سازی @${partner.username} تأیید شد"))
+        }
+    }
+
+    fun deletePartner(userId: String) {
+        viewModelScope.launch {
+            automationRepo.deleteDmPartner(userId)
+        }
+    }
+
+    fun scanDmInboxAndEnqueue(autoStartQueue: Boolean = true) {
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _dmUiState.update { it.copy(isScanningInbox = true, error = null) }
+            try {
+                val partners = automationRepo.getAllDmPartners()
+                if (partners.isEmpty()) {
+                    _dmUiState.update {
+                        it.copy(isScanningInbox = false, error = "ابتدا حداقل یک پیج در لیست ارسال‌کنندگان اضافه کنید.")
+                    }
+                    return@launch
+                }
+
+                val inbox = extendedApi.scanDmInbox(account)
+                var verifiedNow = 0
+                val updatedPartners = partners.map { partner ->
+                    var nextPartner = partner
+                    val matchingThreadId = inbox.threadUsersByThreadId.entries
+                        .firstOrNull { (_, userIds) -> partner.userId in userIds }
+                        ?.key
+                        ?: partner.threadId
+
+                    if (matchingThreadId.isNotBlank() && nextPartner.threadId != matchingThreadId) {
+                        nextPartner = nextPartner.copy(threadId = matchingThreadId)
+                    }
+                    if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
+                        val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
+                        if (msgs.any { it.contains(partner.pairingCode, ignoreCase = true) }) {
+                            nextPartner = nextPartner.copy(isVerified = true)
+                            verifiedNow++
+                        }
+                    }
+                    if (nextPartner != partner) {
+                        automationRepo.upsertDmPartner(nextPartner)
+                    }
+                    nextPartner
+                }
+
+                val verifiedById = updatedPartners.filter { it.isVerified }.associateBy { it.userId }
+                val verifiedByUsername = updatedPartners.filter { it.isVerified }
+                    .associateBy { it.username.lowercase() }
+
+                val extractionType = _dmUiState.value.selectedExtractionType
+                var enqueued = 0
+                inbox.sharedPosts.forEach { msg ->
+                    val matchedPartner = verifiedById[msg.senderUserId]
+                        ?: verifiedByUsername[msg.senderUsername.lowercase()]
+                        ?: updatedPartners.firstOrNull {
+                            it.isVerified && it.threadId.isNotBlank() && it.threadId == msg.threadId &&
+                                msg.senderUserId != account.userId
+                        }
+                    if (matchedPartner != null) {
+                        val inserted = automationRepo.enqueuePostIgnoreDuplicate(
+                            ExtractionQueueItem(
+                                queueId = UUID.randomUUID().toString(),
+                                postUrl = msg.parsedUrl.canonicalPostUrl,
+                                postType = msg.parsedUrl.postType,
+                                shortcode = msg.parsedUrl.shortcode,
+                                sourceUsername = matchedPartner.username,
+                                dmItemId = msg.dmItemId,
+                                extractionType = extractionType,
+                                status = QueueItemStatus.PENDING,
+                                resultBatchId = null,
+                                errorMessage = null,
+                                createdAtMillis = System.currentTimeMillis(),
+                                completedAtMillis = null,
+                            ),
+                        )
+                        if (inserted) enqueued++
+                    }
+                }
+
+                val banner = buildString {
+                    append("بررسی دایرکت انجام شد: $enqueued پست جدید به صف اضافه شد")
+                    if (verifiedNow > 0) append(" • $verifiedNow حساب با کد تأیید فعال شد")
+                }
+                _dmUiState.update { it.copy(isScanningInbox = false, statusBanner = banner) }
+                if (autoStartQueue && enqueued > 0) {
+                    startQueueProcessing()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _dmUiState.update {
+                    it.copy(
+                        isScanningInbox = false,
+                        error = e.message ?: "خطا در خواندن صندوق دایرکت اینستاگرام",
+                    )
+                }
+            }
+        }
+    }
+
+    fun enqueueManualPostUrl() {
+        val raw = _dmUiState.value.manualPostUrlInput.trim()
+        val parsed = InstagramUrlParser.parsePostOrCommentUrl(raw)
+        if (parsed == null) {
+            _dmUiState.update { it.copy(error = "لینک پست یا ریلز معتبر نیست.") }
+            return
+        }
+        viewModelScope.launch {
+            automationRepo.enqueuePostIgnoreDuplicate(
+                ExtractionQueueItem(
+                    queueId = UUID.randomUUID().toString(),
+                    postUrl = parsed.canonicalPostUrl,
+                    postType = parsed.postType,
+                    shortcode = parsed.shortcode,
+                    sourceUsername = "افزودن دستی",
+                    dmItemId = "manual_${UUID.randomUUID()}",
+                    extractionType = _dmUiState.value.selectedExtractionType,
+                    status = QueueItemStatus.PENDING,
+                    resultBatchId = null,
+                    errorMessage = null,
+                    createdAtMillis = System.currentTimeMillis(),
+                    completedAtMillis = null,
+                ),
+            )
+            _dmUiState.update {
+                it.copy(
+                    manualPostUrlInput = "",
+                    statusBanner = "پست /${parsed.postType}/${parsed.shortcode} به صف استخراج اضافه شد.",
+                )
+            }
+        }
+    }
+
+    fun startQueueProcessing() {
+        if (queueProcessorJob?.isActive == true) return
+        queueProcessorJob = viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _dmUiState.update { it.copy(isQueueRunning = true, error = null) }
+
+            try {
+                while (true) {
+                    val next = automationRepo.getNextPendingQueueItem() ?: break
+                    automationRepo.updateQueueItem(next.copy(status = QueueItemStatus.RUNNING, errorMessage = null))
+                    _dmUiState.update {
+                        it.copy(activeQueueStatusText = "در حال استخراج صف: ${next.shortcode} (@${next.sourceUsername})…")
+                    }
+
+                    val parsed = InstagramUrlParser.parsePostOrCommentUrl(next.postUrl)
+                    if (parsed == null) {
+                        automationRepo.updateQueueItem(
+                            next.copy(
+                                status = QueueItemStatus.FAILED,
+                                errorMessage = "آدرس پست نامعتبر است",
+                            ),
+                        )
+                        continue
+                    }
+
+                    try {
+                        val batch = coreApi.extractAll(
+                            parsedUrl = parsed,
+                            extractionType = next.extractionType,
+                            account = account,
+                            onProgress = { prog ->
+                                _dmUiState.update {
+                                    it.copy(
+                                        activeQueueStatusText =
+                                            "${next.shortcode}: ${prog.phaseTitle} (${prog.fetchedComments} کامنت • ${prog.fetchedReplies} پاسخ)",
+                                    )
+                                }
+                            },
+                            onSnapshotUpdated = {},
+                        )
+                        historyRepository.saveBatch(batch)
+                        automationRepo.updateQueueItem(
+                            next.copy(
+                                status = QueueItemStatus.COMPLETED,
+                                resultBatchId = batch.batchId,
+                                errorMessage = null,
+                                completedAtMillis = System.currentTimeMillis(),
+                            ),
+                        )
+                    } catch (e: CancellationException) {
+                        automationRepo.updateQueueItem(next.copy(status = QueueItemStatus.PENDING))
+                        throw e
+                    } catch (e: InstagramSessionExpiredException) {
+                        automationRepo.updateQueueItem(
+                            next.copy(status = QueueItemStatus.PENDING, errorMessage = e.message),
+                        )
+                        _dmUiState.update { it.copy(error = e.message) }
+                        break
+                    } catch (e: InstagramRateLimitException) {
+                        automationRepo.updateQueueItem(
+                            next.copy(status = QueueItemStatus.PENDING, errorMessage = e.message),
+                        )
+                        _dmUiState.update {
+                            it.copy(
+                                error = "محدودیت موقت اینستاگرام برای محافظت از حساب؛ صف متوقف شد و داده‌ها محفوظ هستند.",
+                            )
+                        }
+                        break
+                    } catch (e: Exception) {
+                        automationRepo.updateQueueItem(
+                            next.copy(
+                                status = QueueItemStatus.FAILED,
+                                errorMessage = e.message ?: "خطا در استخراج",
+                            ),
+                        )
+                    }
+
+                    // Mandatory anti-ban cooldown between queued posts
+                    val hasAnother = automationRepo.getNextPendingQueueItem() != null
+                    if (hasAnother) {
+                        val cooldownSec = Random.nextInt(8, 15)
+                        for (sec in cooldownSec downTo 1) {
+                            _dmUiState.update {
+                                it.copy(activeQueueStatusText = "استراحت ضد مسدودیت بین صف‌ها: $sec ثانیه…")
+                            }
+                            delay(1000L)
+                        }
+                    }
+                }
+            } finally {
+                _dmUiState.update { it.copy(isQueueRunning = false, activeQueueStatusText = "") }
+            }
+        }
+    }
+
+    fun pauseQueueProcessing() {
+        queueProcessorJob?.cancel()
+        queueProcessorJob = null
+        viewModelScope.launch {
+            automationRepo.resetStuckRunningQueueItems()
+            _dmUiState.update { it.copy(isQueueRunning = false, activeQueueStatusText = "") }
+        }
+    }
+
+    fun retryQueueItem(item: ExtractionQueueItem) {
+        viewModelScope.launch {
+            automationRepo.updateQueueItem(
+                item.copy(status = QueueItemStatus.PENDING, errorMessage = null),
+            )
+            startQueueProcessing()
+        }
+    }
+
+    fun deleteQueueItem(queueId: String) {
+        viewModelScope.launch {
+            automationRepo.deleteQueueItem(queueId)
+        }
+    }
+
+    fun clearCompletedQueueItems() {
+        viewModelScope.launch {
+            automationRepo.clearCompletedQueueItems()
+        }
+    }
+
+    // ===================== Hashtag Monitoring + RSS + Telegram =====================
+
+    fun updateHashtagSearchInput(value: String) {
+        _hashtagUiState.update { it.copy(searchInput = value, error = null) }
+    }
+
+    fun searchHashtagPreview() {
+        val cleanTag = InstagramUrlParser.normalizeHashtag(_hashtagUiState.value.searchInput)
+        if (cleanTag.isBlank()) {
+            _hashtagUiState.update { it.copy(error = "لطفاً نام هشتگ را وارد کنید (مثلاً تهران یا ai).") }
+            return
+        }
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _hashtagUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _hashtagUiState.update {
+                it.copy(isSearchingTag = true, error = null, previewPosts = emptyList(), statusMessage = null)
+            }
+            try {
+                val posts = extendedApi.fetchHashtagPosts(cleanTag, account)
+                _hashtagUiState.update {
+                    it.copy(
+                        isSearchingTag = false,
+                        previewTag = cleanTag,
+                        previewPosts = posts,
+                        statusMessage = if (posts.isEmpty()) "پستی برای #$cleanTag یافت نشد" else "${posts.size} پست برای #$cleanTag پیدا شد. برای ساخت RSS و پایش ۲ ساعته دکمه تأیید را بزنید.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _hashtagUiState.update {
+                    it.copy(
+                        isSearchingTag = false,
+                        error = e.message ?: "خطا در جستجوی هشتگ",
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmAndMonitorPreviewTag() {
+        val tag = _hashtagUiState.value.previewTag.ifBlank {
+            InstagramUrlParser.normalizeHashtag(_hashtagUiState.value.searchInput)
+        }
+        if (tag.isBlank()) return
+        val posts = _hashtagUiState.value.previewPosts
+
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            automationRepo.saveDiscoveredHashtagPosts(tag, posts)
+            val stored = automationRepo.getPostsForHashtag(tag)
+            automationRepo.upsertMonitoredHashtag(
+                MonitoredHashtag(
+                    tagName = tag,
+                    isActive = true,
+                    lastCheckedMillis = now,
+                    totalPostsFound = stored.size,
+                    createdAtMillis = now,
+                ),
+            )
+            HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+            val xml = RssFeedExporter.toRssXml(tag, stored)
+            _hashtagUiState.update {
+                it.copy(
+                    searchInput = "",
+                    previewTag = "",
+                    previewPosts = emptyList(),
+                    selectedRssTag = tag,
+                    rssXmlPreview = xml,
+                    statusMessage = "مانیتورینگ #$tag فعال شد (بروزرسانی خودکار هر ۲ ساعت + فید RSS آماده شد).",
+                )
+            }
+        }
+    }
+
+    fun openRssForTag(tagName: String) {
+        viewModelScope.launch {
+            val posts = withContext(Dispatchers.IO) {
+                automationRepo.markTagPostsSeen(tagName)
+                automationRepo.getPostsForHashtag(tagName)
+            }
+            val xml = RssFeedExporter.toRssXml(tagName, posts)
+            _hashtagUiState.update {
+                it.copy(selectedRssTag = tagName, rssXmlPreview = xml)
+            }
+        }
+    }
+
+    fun closeRssPreview() {
+        _hashtagUiState.update { it.copy(selectedRssTag = null, rssXmlPreview = "") }
+    }
+
+    fun toggleHashtagActive(tag: MonitoredHashtag) {
+        viewModelScope.launch {
+            val next = tag.copy(isActive = !tag.isActive)
+            automationRepo.upsertMonitoredHashtag(next)
+            val anyActive = automationRepo.getActiveMonitoredHashtags().isNotEmpty()
+            if (anyActive) {
+                HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+            } else {
+                HashtagMonitorScheduler.cancelPeriodic(getApplication())
+            }
+        }
+    }
+
+    fun deleteMonitoredHashtag(tagName: String) {
+        viewModelScope.launch {
+            automationRepo.deleteMonitoredHashtag(tagName)
+            if (_hashtagUiState.value.selectedRssTag == tagName) {
+                closeRssPreview()
+            }
+            if (automationRepo.getActiveMonitoredHashtags().isEmpty()) {
+                HashtagMonitorScheduler.cancelPeriodic(getApplication())
+            }
+        }
+    }
+
+    fun refreshMonitoredHashtagsNow() {
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _hashtagUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            val activeTags = automationRepo.getActiveMonitoredHashtags()
+            if (activeTags.isEmpty()) {
+                _hashtagUiState.update { it.copy(error = "هشتگ فعالی برای بروزرسانی ثبت نشده است.") }
+                return@launch
+            }
+            _hashtagUiState.update { it.copy(isRefreshingAll = true, error = null) }
+            var newPostsTotal = 0
+            var telegramSentTotal = 0
+            val tgConfig = automationRepo.getTelegramConfig()
+
+            try {
+                for ((idx, tag) in activeTags.withIndex()) {
+                    val fetched = extendedApi.fetchHashtagPosts(tag.tagName, account)
+                    val newly = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, fetched)
+                    newPostsTotal += newly.size
+                    val allStored = automationRepo.getPostsForHashtag(tag.tagName)
+                    automationRepo.upsertMonitoredHashtag(
+                        tag.copy(
+                            lastCheckedMillis = System.currentTimeMillis(),
+                            totalPostsFound = allStored.size,
+                        ),
+                    )
+                    if (tgConfig.isEnabled && tgConfig.isConfigured && newly.isNotEmpty()) {
+                        for (post in newly.take(10)) {
+                            val ok = runCatching {
+                                extendedApi.sendTelegramMessage(
+                                    botToken = tgConfig.botToken,
+                                    chatId = tgConfig.adminChatId,
+                                    text = com.example.worker.HashtagMonitorWorker.formatTelegramHashtagAlert(post),
+                                )
+                            }.isSuccess
+                            if (ok) {
+                                automationRepo.markPostSentToTelegram(post.id)
+                                telegramSentTotal++
+                            }
+                            delay(900L)
+                        }
+                    }
+                    if (idx < activeTags.lastIndex) delay(3500L)
+                }
+
+                // Refresh currently opened RSS preview if any
+                _hashtagUiState.value.selectedRssTag?.let { openTag ->
+                    val posts = automationRepo.getPostsForHashtag(openTag)
+                    _hashtagUiState.update { it.copy(rssXmlPreview = RssFeedExporter.toRssXml(openTag, posts)) }
+                }
+
+                _hashtagUiState.update {
+                    it.copy(
+                        isRefreshingAll = false,
+                        statusMessage = "بروزرسانی انجام شد: $newPostsTotal پست جدید شناسایی شد" +
+                            if (telegramSentTotal > 0) " و $telegramSentTotal پیام به تلگرام ارسال شد." else ".",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _hashtagUiState.update {
+                    it.copy(isRefreshingAll = false, error = e.message ?: "خطا در بروزرسانی هشتگ‌ها")
+                }
+            }
+        }
+    }
+
+    fun updateTelegramFields(token: String? = null, chatId: String? = null, enabled: Boolean? = null) {
+        _hashtagUiState.update { state ->
+            state.copy(
+                botTokenInput = token ?: state.botTokenInput,
+                adminChatIdInput = chatId ?: state.adminChatIdInput,
+                telegramEnabled = enabled ?: state.telegramEnabled,
+                error = null,
+            )
+        }
+    }
+
+    fun saveAndTestTelegram(sendTestMessage: Boolean) {
+        val state = _hashtagUiState.value
+        val token = state.botTokenInput.trim()
+        val chatId = state.adminChatIdInput.trim()
+        if (sendTestMessage && (token.isBlank() || chatId.isBlank())) {
+            _hashtagUiState.update { it.copy(error = "توکن ربات تلگرام و آیدی عددی ادمین را وارد کنید.") }
+            return
+        }
+        viewModelScope.launch {
+            _hashtagUiState.update { it.copy(isTestingTelegram = true, error = null) }
+            try {
+                automationRepo.saveTelegramConfig(
+                    botToken = token,
+                    adminChatId = chatId,
+                    isEnabled = state.telegramEnabled,
+                )
+                if (sendTestMessage) {
+                    extendedApi.sendTelegramMessage(
+                        botToken = token,
+                        chatId = chatId,
+                        text = "✅ اتصال ربات تلگرام به مانیتورینگ هشتگ اینستاکامینت با موفقیت برقرار شد.",
+                    )
+                }
+                _hashtagUiState.update {
+                    it.copy(
+                        isTestingTelegram = false,
+                        statusMessage = if (sendTestMessage) "پیام آزمایشی با موفقیت به ربات تلگرام ارسال و تنظیمات ذخیره شد." else "تنظیمات تلگرام ذخیره شد.",
+                    )
+                }
+            } catch (e: Exception) {
+                _hashtagUiState.update {
+                    it.copy(isTestingTelegram = false, error = e.message ?: "خطا در ذخیره یا تست ربات تلگرام")
+                }
+            }
+        }
+    }
+}

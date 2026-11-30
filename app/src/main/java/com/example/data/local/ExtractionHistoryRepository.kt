@@ -4,9 +4,12 @@ import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
 import com.example.domain.model.ExtractionType
+import com.example.domain.model.HistoricalCommentMatch
+import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 class ExtractionHistoryRepository(private val dao: ExtractionDao) {
 
@@ -27,6 +30,7 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
                 totalPostLikes = entity.totalPostLikes,
                 totalCommentLikes = entity.totalCommentLikes,
                 items = emptyList(),
+                postMetadata = deserializePostMetadata(entity.postMetadataJson),
             )
         }
     }
@@ -44,6 +48,7 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
             totalReplies = batch.totalReplies,
             totalPostLikes = batch.totalPostLikes,
             totalCommentLikes = batch.totalCommentLikes,
+            postMetadataJson = serializePostMetadata(batch.postMetadata),
         )
         val recordEntities = batch.items.map { item ->
             ExtractedRecordEntity(
@@ -86,22 +91,80 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
             totalPostLikes = batchEntity.totalPostLikes,
             totalCommentLikes = batchEntity.totalCommentLikes,
             items = items,
+            postMetadata = deserializePostMetadata(batchEntity.postMetadataJson),
         )
     }
 
     suspend fun findLocalComment(commentId: String): SearchCommentResult? {
-        val targetEntity = dao.findFirstRecordByItemId(commentId) ?: return null
-        val target = targetEntity.toDomain()
+        val allRows = dao.findAllRecordsByItemId(commentId)
+        val firstRow = allRows.firstOrNull() ?: return null
+        val target = firstRow.record.toDomain()
         val parent = target.parentCommentId?.let { parentId ->
             dao.findFirstRecordByItemId(parentId)?.toDomain()
         }
         val replies = dao.findRepliesForComment(target.itemId).map { it.toDomain() }
+        val batch = dao.getBatchById(firstRow.record.batchId)
+        val postMeta = batch?.let { deserializePostMetadata(it.postMetadataJson) }
+        val userHistory = findUserHistoryMatches(
+            userId = target.userId,
+            username = target.username,
+            excludeItemId = target.itemId,
+        )
         return SearchCommentResult(
             targetComment = target,
             parentComment = parent,
             replies = replies,
             sourceLabel = "یافت‌شده در حافظه استخراج‌های قبلی",
+            postMetadata = postMeta,
+            databaseMatches = allRows.map { row ->
+                HistoricalCommentMatch(
+                    batchId = row.record.batchId,
+                    postUrl = row.postUrl,
+                    shortcode = row.shortcode,
+                    extractedAtMillis = row.extractedAtMillis,
+                    record = row.record.toDomain(),
+                )
+            },
+            userHistoryMatches = userHistory,
         )
+    }
+
+    suspend fun findAllDatabaseMatchesForComment(commentId: String): List<HistoricalCommentMatch> {
+        return dao.findAllRecordsByItemId(commentId).map { row ->
+            HistoricalCommentMatch(
+                batchId = row.record.batchId,
+                postUrl = row.postUrl,
+                shortcode = row.shortcode,
+                extractedAtMillis = row.extractedAtMillis,
+                record = row.record.toDomain(),
+            )
+        }
+    }
+
+    suspend fun findUserHistoryMatches(
+        userId: String,
+        username: String,
+        excludeItemId: String,
+    ): List<HistoricalCommentMatch> {
+        if (userId.isBlank() && username.isBlank()) return emptyList()
+        return dao.findUserCommentHistory(
+            userId = userId,
+            username = username,
+            excludeItemId = excludeItemId,
+        ).map { row ->
+            HistoricalCommentMatch(
+                batchId = row.record.batchId,
+                postUrl = row.postUrl,
+                shortcode = row.shortcode,
+                extractedAtMillis = row.extractedAtMillis,
+                record = row.record.toDomain(),
+            )
+        }
+    }
+
+    suspend fun findSavedPostMetadataByShortcode(shortcode: String): PostMetadata? {
+        return dao.getBatchesByShortcode(shortcode)
+            .firstNotNullOfOrNull { deserializePostMetadata(it.postMetadataJson) }
     }
 
     suspend fun deleteBatch(batchId: String) {
@@ -127,5 +190,52 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
             replyCount = replyCount,
             referenceUrl = referenceUrl,
         )
+    }
+
+    companion object {
+        fun serializePostMetadata(meta: PostMetadata?): String {
+            if (meta == null) return ""
+            return JSONObject().apply {
+                put("mediaId", meta.mediaId)
+                put("shortcode", meta.shortcode)
+                put("postType", meta.postType)
+                put("postUrl", meta.postUrl)
+                put("ownerUserId", meta.ownerUserId)
+                put("ownerUsername", meta.ownerUsername)
+                put("ownerFullName", meta.ownerFullName)
+                put("ownerAvatarUrl", meta.ownerAvatarUrl)
+                put("ownerIsVerified", meta.ownerIsVerified)
+                put("caption", meta.caption)
+                put("thumbnailUrl", meta.thumbnailUrl)
+                put("takenAtUtc", meta.takenAtUtc)
+                put("likeCount", meta.likeCount)
+                put("commentCount", meta.commentCount)
+                put("viewOrPlayCount", meta.viewOrPlayCount)
+            }.toString()
+        }
+
+        fun deserializePostMetadata(jsonStr: String): PostMetadata? {
+            if (jsonStr.isBlank()) return null
+            return runCatching {
+                val o = JSONObject(jsonStr)
+                PostMetadata(
+                    mediaId = o.optString("mediaId"),
+                    shortcode = o.optString("shortcode"),
+                    postType = o.optString("postType", "p"),
+                    postUrl = o.optString("postUrl"),
+                    ownerUserId = o.optString("ownerUserId"),
+                    ownerUsername = o.optString("ownerUsername"),
+                    ownerFullName = o.optString("ownerFullName"),
+                    ownerAvatarUrl = o.optString("ownerAvatarUrl"),
+                    ownerIsVerified = o.optBoolean("ownerIsVerified", false),
+                    caption = o.optString("caption"),
+                    thumbnailUrl = o.optString("thumbnailUrl"),
+                    takenAtUtc = o.optLong("takenAtUtc", 0L),
+                    likeCount = o.optInt("likeCount", 0),
+                    commentCount = o.optInt("commentCount", 0),
+                    viewOrPlayCount = o.optInt("viewOrPlayCount", 0),
+                )
+            }.getOrNull()
+        }
     }
 }

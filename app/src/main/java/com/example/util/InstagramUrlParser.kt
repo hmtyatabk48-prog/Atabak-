@@ -4,6 +4,11 @@ import com.example.domain.model.ParsedInstagramUrl
 import java.math.BigInteger
 import java.net.URI
 
+sealed interface ProfileLookupTarget {
+    data class ByUserId(val userId: String) : ProfileLookupTarget
+    data class ByUsername(val username: String) : ProfileLookupTarget
+}
+
 object InstagramUrlParser {
 
     private const val IG_ALPHABET =
@@ -21,6 +26,13 @@ object InstagramUrlParser {
         Regex("^/(?:[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/comments|/c/(\\d+)(?:/r/(\\d+))?)?/?$")
 
     private val COMMENT_ID_REGEX = Regex("^\\d{10,25}$")
+    private val NUMERIC_USER_ID_REGEX = Regex("^\\d{3,20}$")
+    private val USERNAME_REGEX = Regex("^[A-Za-z0-9._]{1,30}$")
+    private val RESERVED_PATH_SEGMENTS = setOf(
+        "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct", "about", "developer",
+    )
+    private val INLINE_POST_URL_REGEX =
+        Regex("https?://(?:www\\.|m\\.)?(?:instagram\\.com|instagr\\.am)/(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?")
 
     fun parsePostOrCommentUrl(rawInput: String): ParsedInstagramUrl? {
         val trimmed = rawInput.trim()
@@ -70,6 +82,61 @@ object InstagramUrlParser {
             commentId = commentId,
             canonicalPostUrl = canonicalPostUrl,
         )
+    }
+
+    fun parseProfileInput(rawInput: String): ProfileLookupTarget? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+
+        if (NUMERIC_USER_ID_REGEX.matches(trimmed)) {
+            return ProfileLookupTarget.ByUserId(trimmed)
+        }
+
+        val noAt = trimmed.removePrefix("@").trim()
+        if (USERNAME_REGEX.matches(noAt) && !trimmed.contains("/")) {
+            return ProfileLookupTarget.ByUsername(noAt.lowercase())
+        }
+
+        val normalizedUrl = when {
+            trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+            trimmed.startsWith("instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("m.instagram.com", ignoreCase = true) -> "https://$trimmed"
+            else -> return null
+        }
+
+        val uri = runCatching { URI(normalizedUrl) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host !in ALLOWED_HOSTS) return null
+
+        val segments = uri.path.orEmpty()
+            .split('/')
+            .filter { it.isNotBlank() }
+        val first = segments.firstOrNull() ?: return null
+        if (first.lowercase() in RESERVED_PATH_SEGMENTS) return null
+        val clean = first.removePrefix("@")
+        return if (USERNAME_REGEX.matches(clean)) {
+            ProfileLookupTarget.ByUsername(clean.lowercase())
+        } else {
+            null
+        }
+    }
+
+    fun normalizeHashtag(rawInput: String): String {
+        return rawInput.trim()
+            .removePrefix("#")
+            .trim()
+            .replace(" ", "")
+            .lowercase()
+    }
+
+    fun extractPostUrlsFromText(text: String): List<ParsedInstagramUrl> {
+        if (text.isBlank()) return emptyList()
+        return INLINE_POST_URL_REGEX.findAll(text)
+            .mapNotNull { parsePostOrCommentUrl(it.value) }
+            .distinctBy { it.shortcode }
+            .toList()
     }
 
     fun isStandaloneCommentId(rawInput: String): Boolean {

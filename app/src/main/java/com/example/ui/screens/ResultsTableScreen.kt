@@ -39,8 +39,10 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SubdirectoryArrowLeft
@@ -91,6 +93,7 @@ import coil.compose.AsyncImage
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
+import com.example.ui.components.PostMetadataCard
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
@@ -162,6 +165,7 @@ fun ResultsTableScreen(
     onViewModeChange: (ResultViewMode) -> Unit,
     onToggleParentCollapsed: (String) -> Unit,
     onInspectInSearch: (String) -> Unit,
+    onInspectProfile: (String) -> Unit,
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -172,6 +176,7 @@ fun ResultsTableScreen(
     val tableScrollState = rememberScrollState()
     var selectedRecord by remember { mutableStateOf<ExtractedRecord?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showPostMetaBanner by remember { mutableStateOf(false) }
     var pendingSaveFormat by remember { mutableStateOf(ExportFormat.XLSX) }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -282,6 +287,18 @@ fun ResultsTableScreen(
                     }
                 },
                 actions = {
+                    if (state.batch?.postMetadata != null) {
+                        IconButton(
+                            onClick = { showPostMetaBanner = !showPostMetaBanner },
+                            modifier = Modifier.testTag("toggle_post_meta_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = "مشخصات پست",
+                                tint = if (showPostMetaBanner) CoralPrimary else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = {
                             val next = if (state.viewMode == ResultViewMode.TABLE) {
@@ -352,6 +369,24 @@ fun ResultsTableScreen(
                 SummaryBadge("پاسخ", batch.totalReplies, IndigoSecondary, Modifier.weight(1f))
                 SummaryBadge("لایک پست", batch.totalPostLikes, AmberAccent, Modifier.weight(1f))
                 SummaryBadge("لایک کامنت", batch.totalCommentLikes, Color(0xFF9333EA), Modifier.weight(1f))
+            }
+
+            if (showPostMetaBanner && batch.postMetadata != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                ) {
+                    PostMetadataCard(
+                        meta = batch.postMetadata,
+                        onInspectOwner = onInspectProfile,
+                        onCopyPostUrl = { url ->
+                            clipboard.setText(AnnotatedString(url))
+                            Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
             }
 
             // Filter & Sort Controls
@@ -484,13 +519,16 @@ fun ResultsTableScreen(
                         key = { it.uniqueKey },
                         contentType = { it.kind },
                     ) { record ->
-                        TreeRecordCard(
+                            TreeRecordCard(
                             record = record,
                             isCollapsed = record.itemId in state.collapsedParentIds,
                             onToggleCollapse = { onToggleParentCollapsed(record.itemId) },
                             onCopyLink = {
                                 clipboard.setText(AnnotatedString(record.referenceUrl))
                                 Toast.makeText(context, "لینک / شناسه کپی شد", Toast.LENGTH_SHORT).show()
+                            },
+                            onInspectProfile = {
+                                onInspectProfile(record.username.ifBlank { record.userId })
                             },
                             onClick = { selectedRecord = record },
                         )
@@ -507,6 +545,10 @@ fun ResultsTableScreen(
             onCopyLink = {
                 clipboard.setText(AnnotatedString(record.referenceUrl))
                 Toast.makeText(context, "لینک مستقیم کپی شد", Toast.LENGTH_SHORT).show()
+            },
+            onInspectProfile = {
+                selectedRecord = null
+                onInspectProfile(record.username.ifBlank { record.userId })
             },
             onInspectInSearch = {
                 selectedRecord = null
@@ -828,6 +870,7 @@ private fun TreeRecordCard(
     isCollapsed: Boolean,
     onToggleCollapse: () -> Unit,
     onCopyLink: () -> Unit,
+    onInspectProfile: () -> Unit,
     onClick: () -> Unit,
 ) {
     val isReply = record.kind == ExtractedItemKind.REPLY
@@ -921,6 +964,22 @@ private fun TreeRecordCard(
                         )
                     }
                 }
+                TextButton(
+                    onClick = onInspectProfile,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PersonSearch,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "استخراج اطلاعات",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
 
             if (record.referenceUrl.isNotBlank()) {
@@ -1001,6 +1060,7 @@ private fun RecordDetailDialog(
     record: ExtractedRecord,
     onDismiss: () -> Unit,
     onCopyLink: () -> Unit,
+    onInspectProfile: () -> Unit,
     onInspectInSearch: () -> Unit,
     onOpenExternal: () -> Unit,
 ) {
@@ -1071,6 +1131,18 @@ private fun RecordDetailDialog(
                             modifier = Modifier.size(16.dp),
                         )
                     }
+                }
+                OutlinedButton(
+                    onClick = onInspectProfile,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PersonSearch,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("استخراج اطلاعات پیج")
                 }
                 if (record.kind == ExtractedItemKind.COMMENT || record.kind == ExtractedItemKind.REPLY) {
                     OutlinedButton(

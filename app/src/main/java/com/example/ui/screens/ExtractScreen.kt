@@ -76,7 +76,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import com.example.domain.model.ExtractionType
+import com.example.ui.components.PostMetadataCard
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.IndigoSecondary
@@ -95,6 +99,7 @@ fun ExtractScreen(
     onStopAndShowPartial: () -> Unit,
     onRetry: () -> Unit,
     onReconnect: () -> Unit,
+    onInspectProfile: (String) -> Unit,
     onNavigateBack: () -> Unit,
 ) {
     BackHandler {
@@ -167,6 +172,7 @@ fun ExtractScreen(
                         state = state,
                         onSelectMode = onSelectMode,
                         onChangeUrl = onBackToUrl,
+                        onInspectProfile = onInspectProfile,
                     )
 
                     ExtractStep.LOADING -> LoadingExtractionStep(
@@ -363,8 +369,11 @@ private fun ChooseExtractionModeStep(
     state: ExtractUiState,
     onSelectMode: (ExtractionType) -> Unit,
     onChangeUrl: () -> Unit,
+    onInspectProfile: (String) -> Unit,
 ) {
     val parsed = state.parsedUrl
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     Column(
         modifier = Modifier
@@ -404,6 +413,29 @@ private fun ChooseExtractionModeStep(
                     }
                 }
             }
+        }
+
+        if (state.isLoadingPreviewMeta) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                Text(
+                    text = "در حال دریافت اطلاعات خود پست…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else if (state.previewPostMetadata != null) {
+            PostMetadataCard(
+                meta = state.previewPostMetadata,
+                onInspectOwner = onInspectProfile,
+                onCopyPostUrl = { url ->
+                    clipboard.setText(AnnotatedString(url))
+                    Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
+                },
+            )
         }
 
         Text(

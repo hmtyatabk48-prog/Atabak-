@@ -79,6 +79,49 @@ data class ParsedInstagramUrl(
     val canonicalPostUrl: String,
 )
 
+data class PostMetadata(
+    val mediaId: String,
+    val shortcode: String,
+    val postType: String,
+    val postUrl: String,
+    val ownerUserId: String,
+    val ownerUsername: String,
+    val ownerFullName: String,
+    val ownerAvatarUrl: String,
+    val ownerIsVerified: Boolean,
+    val caption: String,
+    val thumbnailUrl: String,
+    val takenAtUtc: Long,
+    val likeCount: Int,
+    val commentCount: Int,
+    val viewOrPlayCount: Int = 0,
+)
+
+data class BioLinkItem(
+    val title: String,
+    val url: String,
+)
+
+data class InstagramProfileInfo(
+    val userId: String,
+    val username: String,
+    val fullName: String,
+    val biography: String,
+    val externalUrl: String,
+    val bioLinks: List<BioLinkItem>,
+    val publicPhone: String,
+    val publicEmail: String,
+    val categoryName: String,
+    val followerCount: Int,
+    val followingCount: Int,
+    val postCount: Int,
+    val isPrivate: Boolean,
+    val isVerified: Boolean,
+    val isBusiness: Boolean,
+    val profilePicUrlHd: String,
+    val dateJoinedLabel: String,
+)
+
 data class ExtractedRecord(
     val uniqueKey: String,
     val kind: ExtractedItemKind,
@@ -121,6 +164,15 @@ data class ExtractionBatch(
     val totalPostLikes: Int,
     val totalCommentLikes: Int,
     val items: List<ExtractedRecord>,
+    val postMetadata: PostMetadata? = null,
+)
+
+data class HistoricalCommentMatch(
+    val batchId: String,
+    val postUrl: String,
+    val shortcode: String,
+    val extractedAtMillis: Long,
+    val record: ExtractedRecord,
 )
 
 data class SearchCommentResult(
@@ -128,4 +180,77 @@ data class SearchCommentResult(
     val parentComment: ExtractedRecord? = null,
     val replies: List<ExtractedRecord> = emptyList(),
     val sourceLabel: String,
+    val postMetadata: PostMetadata? = null,
+    val databaseMatches: List<HistoricalCommentMatch> = emptyList(),
+    val userHistoryMatches: List<HistoricalCommentMatch> = emptyList(),
 )
+
+enum class QueueItemStatus(val labelFa: String) {
+    PENDING("در صف انتظار"),
+    RUNNING("در حال استخراج"),
+    COMPLETED("تکمیل‌شده"),
+    FAILED("خطا (قابل تلاش مجدد)"),
+}
+
+data class PairedDmPartner(
+    val userId: String,
+    val username: String,
+    val fullName: String,
+    val profilePicUrl: String,
+    val pairingCode: String,
+    val isVerified: Boolean,
+    val dmSent: Boolean,
+    val threadId: String,
+    val lastSeenItemId: String,
+    val createdAtMillis: Long,
+)
+
+data class ExtractionQueueItem(
+    val queueId: String,
+    val postUrl: String,
+    val postType: String,
+    val shortcode: String,
+    val sourceUsername: String,
+    val dmItemId: String,
+    val extractionType: ExtractionType,
+    val status: QueueItemStatus,
+    val resultBatchId: String?,
+    val errorMessage: String?,
+    val createdAtMillis: Long,
+    val completedAtMillis: Long?,
+)
+
+data class MonitoredHashtag(
+    val tagName: String,
+    val isActive: Boolean,
+    val lastCheckedMillis: Long,
+    val totalPostsFound: Int,
+    val createdAtMillis: Long,
+)
+
+data class HashtagPost(
+    val id: String,
+    val tagName: String,
+    val mediaId: String,
+    val shortcode: String,
+    val postUrl: String,
+    val ownerUsername: String,
+    val ownerFullName: String,
+    val caption: String,
+    val thumbnailUrl: String,
+    val takenAtUtc: Long,
+    val likeCount: Int,
+    val commentCount: Int,
+    val discoveredAtMillis: Long,
+    val isNew: Boolean,
+    val sentToTelegram: Boolean,
+)
+
+data class TelegramConfig(
+    val botToken: String = "",
+    val adminChatId: String = "",
+    val isEnabled: Boolean = false,
+) {
+    val isConfigured: Boolean
+        get() = botToken.isNotBlank() && adminChatId.isNotBlank()
+}

@@ -6,7 +6,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +35,8 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SubdirectoryArrowLeft
 import androidx.compose.material.icons.rounded.Verified
@@ -54,6 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -77,7 +79,10 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.ExtractedRecord
+import com.example.domain.model.HistoricalCommentMatch
 import com.example.domain.model.SearchCommentResult
+import com.example.ui.components.PostMetadataCard
+import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
 import com.example.ui.theme.IndigoSecondary
@@ -92,6 +97,8 @@ fun SearchScreen(
     state: SearchUiState,
     onQueryChange: (String) -> Unit,
     onSearchSubmit: (String?) -> Unit,
+    onInspectProfile: (String) -> Unit,
+    onOpenBatch: (String) -> Unit,
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -104,7 +111,7 @@ fun SearchScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "جستجوی کامنت",
+                        text = "جستجوی کامنت و پست",
                         style = MaterialTheme.typography.titleLarge,
                     )
                 },
@@ -149,13 +156,13 @@ fun SearchScreen(
                 ) {
                     Column(modifier = Modifier.padding(18.dp)) {
                         Text(
-                            text = "لینک یا شناسه کامنت را وارد کنید",
+                            text = "لینک پست، لینک کامنت یا شناسه کامنت را وارد کنید",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "با ارسال لینک کامل کامنت یا شناسه عددی، متن و مشخصات کامل کامنت را مشاهده کنید.",
+                            text = "نتیجه کامنت به همراه مشخصات خود پست استخراج می‌شود و تمام سوابق موجود در دیتابیس نیز نمایش داده می‌شوند.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -260,7 +267,7 @@ fun SearchScreen(
                                         modifier = Modifier.size(20.dp),
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("نمایش کامنت")
+                                    Text("جستجو و بررسی")
                                 }
                             }
                         }
@@ -295,14 +302,50 @@ fun SearchScreen(
                     }
                 }
 
+                val postMeta = state.postOnlyMetadata
                 val result = state.result
-                if (result != null) {
+                if (postMeta != null) {
+                    PostMetadataCard(
+                        meta = postMeta,
+                        onInspectOwner = onInspectProfile,
+                        onCopyPostUrl = { url ->
+                            clipboard.setText(AnnotatedString(url))
+                            Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                    if (state.postDbBatchCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = EmeraldConnected.copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "این پست قبلاً ${state.postDbBatchCount} بار در دیتابیس استخراج و ذخیره شده است.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = EmeraldConnected,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                } else if (result != null) {
+                    result.postMetadata?.let { meta ->
+                        PostMetadataCard(
+                            meta = meta,
+                            onInspectOwner = onInspectProfile,
+                            onCopyPostUrl = { url ->
+                                clipboard.setText(AnnotatedString(url))
+                                Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                    }
+
                     SearchResultCard(
                         result = result,
                         onCopy = { url ->
                             clipboard.setText(AnnotatedString(url))
                             Toast.makeText(context, "لینک کامنت کپی شد", Toast.LENGTH_SHORT).show()
                         },
+                        onInspectProfile = onInspectProfile,
                         onOpenExternal = { url ->
                             if (InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
                                 runCatching {
@@ -310,6 +353,13 @@ fun SearchScreen(
                                 }
                             }
                         },
+                    )
+
+                    DatabaseHistoryCheckCard(
+                        exactMatches = result.databaseMatches,
+                        userMatches = result.userHistoryMatches,
+                        targetUsername = result.targetComment.username,
+                        onOpenBatch = onOpenBatch,
                     )
                 } else if (!state.isSearching) {
                     Surface(
@@ -333,14 +383,14 @@ fun SearchScreen(
                             )
                             Spacer(modifier = Modifier.height(14.dp))
                             Text(
-                                text = "جستجوی دقیق بر اساس لینک یا شناسه کامنت",
+                                text = "جستجوی دقیق بر اساس لینک پست، کامنت یا شناسه",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center,
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "اگر کامنتی را قبلاً استخراج کرده باشید، با شناسه عددی به صورت آنی نمایش داده می‌شود؛ و با لینک کامل مستقیماً از اینستاگرام دریافت می‌شود.",
+                                text = "علاوه بر نمایش کامنت و مشخصات خود پست، دیتابیس برنامه برای سوابق قبلی همین شناسه و کاربر بررسی می‌شود.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
@@ -357,6 +407,7 @@ fun SearchScreen(
 private fun SearchResultCard(
     result: SearchCommentResult,
     onCopy: (String) -> Unit,
+    onInspectProfile: (String) -> Unit,
     onOpenExternal: (String) -> Unit,
 ) {
     val target = result.targetComment
@@ -391,12 +442,20 @@ private fun SearchResultCard(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "در پاسخ به کامنت @${parent.username}:",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "در پاسخ به کامنت @${parent.username}:",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            TextButton(onClick = { onInspectProfile(parent.username.ifBlank { parent.userId }) }) {
+                                Text("استخراج اطلاعات", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                         Text(
                             text = parent.text,
                             style = MaterialTheme.typography.bodySmall,
@@ -437,6 +496,18 @@ private fun SearchResultCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                FilledTonalButton(
+                    onClick = { onInspectProfile(target.username.ifBlank { target.userId }) },
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PersonSearch,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("استخراج اطلاعات", style = MaterialTheme.typography.labelSmall)
                 }
             }
 
@@ -576,6 +647,7 @@ private fun SearchResultCard(
                     result.replies.forEach { reply ->
                         ReplyMiniRow(
                             reply = reply,
+                            onInspectProfile = { onInspectProfile(reply.username.ifBlank { reply.userId }) },
                             onCopyLink = { onCopy(reply.referenceUrl) },
                         )
                     }
@@ -586,8 +658,122 @@ private fun SearchResultCard(
 }
 
 @Composable
+private fun DatabaseHistoryCheckCard(
+    exactMatches: List<HistoricalCommentMatch>,
+    userMatches: List<HistoricalCommentMatch>,
+    targetUsername: String,
+    onOpenBatch: (String) -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("search_db_history_card"),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = null,
+                    tint = AmberAccent,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "بررسی سوابق در دیتابیس برنامه",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            if (exactMatches.isEmpty() && userMatches.isEmpty()) {
+                Text(
+                    text = "سابقه‌ای برای این شناسه کامنت یا کاربر @$targetUsername در استخراج‌های قبلی دیتابیس یافت نشد.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (exactMatches.isNotEmpty()) {
+                Text(
+                    text = "سوابق دقیق همین شناسه کامنت (${exactMatches.size} مورد):",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = EmeraldConnected,
+                )
+                exactMatches.forEach { match ->
+                    HistoricalMatchRow(match = match, onOpenBatch = { onOpenBatch(match.batchId) })
+                }
+            }
+
+            if (userMatches.isNotEmpty()) {
+                if (exactMatches.isNotEmpty()) HorizontalDivider()
+                Text(
+                    text = "سایر کامنت‌های قبلی از @$targetUsername در دیتابیس (${userMatches.size} مورد):",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = IndigoSecondary,
+                )
+                userMatches.forEach { match ->
+                    HistoricalMatchRow(match = match, onOpenBatch = { onOpenBatch(match.batchId) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoricalMatchRow(
+    match: HistoricalCommentMatch,
+    onOpenBatch: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onOpenBatch),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "پست /${match.shortcode}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontFamily = PlusJakartaFontFamily,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = PersianDateFormatter.formatJalaliMonthDay(match.extractedAtMillis),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (match.record.text.isNotBlank()) {
+                Text(
+                    text = match.record.text,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReplyMiniRow(
     reply: ExtractedRecord,
+    onInspectProfile: () -> Unit,
     onCopyLink: () -> Unit,
 ) {
     Surface(
@@ -611,12 +797,24 @@ private fun ReplyMiniRow(
             ThumbnailAvatar(reply.profilePicUrl, reply.username, 30.dp)
             Spacer(modifier = Modifier.width(8.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "@${reply.username}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = PlusJakartaFontFamily,
-                    fontWeight = FontWeight.Bold,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "@${reply.username}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = PlusJakartaFontFamily,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "استخراج اطلاعات",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable(onClick = onInspectProfile),
+                    )
+                }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = reply.text,

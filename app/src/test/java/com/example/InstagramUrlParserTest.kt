@@ -73,4 +73,37 @@ class InstagramUrlParserTest {
         val formatted = PersianDateFormatter.formatCompactJalali(1735689600L)
         assertTrue(formatted.startsWith("1403/10/12"))
     }
+
+    @Test
+    fun parseProfileInput_handlesNumericIdUsernameAndUrl() {
+        val numeric = InstagramUrlParser.parseProfileInput("25025320")
+        assertTrue(numeric is com.example.util.ProfileLookupTarget.ByUserId)
+        assertEquals("25025320", (numeric as com.example.util.ProfileLookupTarget.ByUserId).userId)
+
+        val atUser = InstagramUrlParser.parseProfileInput("@Cristiano")
+        assertTrue(atUser is com.example.util.ProfileLookupTarget.ByUsername)
+        assertEquals("cristiano", (atUser as com.example.util.ProfileLookupTarget.ByUsername).username)
+
+        val urlUser = InstagramUrlParser.parseProfileInput("https://www.instagram.com/nasa/?igsh=123")
+        assertTrue(urlUser is com.example.util.ProfileLookupTarget.ByUsername)
+        assertEquals("nasa", (urlUser as com.example.util.ProfileLookupTarget.ByUsername).username)
+
+        assertNull(InstagramUrlParser.parseProfileInput("https://www.instagram.com/p/DdURPsZsMYj/"))
+    }
+
+    @Test
+    fun normalizeHashtag_stripsHashWhitespaceAndLowercases() {
+        assertEquals("tehran", InstagramUrlParser.normalizeHashtag("#Tehran"))
+        assertEquals("ai_news", InstagramUrlParser.normalizeHashtag(" ai_news "))
+        assertEquals("برنامه_نویسی", InstagramUrlParser.normalizeHashtag("  #برنامه_نویسی "))
+    }
+
+    @Test
+    fun extractPostUrlsFromText_findsMultipleInstagramLinks() {
+        val text = "سلام این پست‌ها رو ببین https://www.instagram.com/p/DdURPsZsMYj/ و https://instagram.com/reel/C8xYzAb1234/?utm_source=ig"
+        val found = InstagramUrlParser.extractPostUrlsFromText(text)
+        assertEquals(2, found.size)
+        assertEquals("DdURPsZsMYj", found[0].shortcode)
+        assertEquals("C8xYzAb1234", found[1].shortcode)
+    }
 }
