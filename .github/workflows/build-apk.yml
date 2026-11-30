@@ -23,6 +23,12 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Prepare debug keystore and .env
         run: |
           if [ -f debug.keystore.base64 ]; then
@@ -40,7 +46,7 @@ jobs:
       - name: Build Debug APK
         run: gradle :app:assembleDebug --no-daemon
 
-      - name: Rename APK for Release
+      - name: Prepare Release APK
         run: |
           mkdir -p release-apk
           cp app/build/outputs/apk/debug/app-debug.apk "release-apk/InstaComment-v1.0.${{ github.run_number }}.apk"
