@@ -13,8 +13,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -25,6 +29,7 @@ import androidx.navigation.navArgument
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ExtractScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.InstagramAuthScreen
 import com.example.ui.screens.ResultsTableScreen
 import com.example.ui.screens.SearchScreen
 import com.example.ui.theme.CoralPrimary
@@ -79,27 +84,51 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
 
     val activeAccount = account
     if (activeAccount == null) {
-        ConnectScreen(
-            isVerifying = isVerifyingLogin,
-            loginError = loginError,
-            onCookiesCaptured = { cookieHeader, csrfToken, dsUserId ->
-                viewModel.onInstagramCookiesCaptured(
-                    cookieHeader = cookieHeader,
-                    csrfToken = csrfToken,
-                    dsUserId = dsUserId,
-                    onSuccess = {},
-                )
-            },
-            onConnectWithSessionIdOrCookie = { rawInput ->
-                viewModel.connectWithSessionIdOrCookie(rawInput)
-            },
-            onClearError = viewModel::clearLoginError,
-        )
+        var showInAppAuthScreen by remember { mutableStateOf(false) }
+        var openSessionDialog by remember { mutableStateOf(false) }
+
+        if (showInAppAuthScreen) {
+            InstagramAuthScreen(
+                isVerifying = isVerifyingLogin,
+                onBack = { showInAppAuthScreen = false },
+                onSwitchToSessionId = {
+                    showInAppAuthScreen = false
+                    openSessionDialog = true
+                },
+                onCookiesCaptured = { cookieHeader, csrfToken, dsUserId ->
+                    showInAppAuthScreen = false
+                    viewModel.onInstagramCookiesCaptured(
+                        cookieHeader = cookieHeader,
+                        csrfToken = csrfToken,
+                        dsUserId = dsUserId,
+                        onSuccess = {},
+                    )
+                },
+            )
+        } else {
+            ConnectScreen(
+                isVerifying = isVerifyingLogin,
+                loginError = loginError,
+                openSessionDialogInitially = openSessionDialog,
+                onOpenInAppAuth = {
+                    openSessionDialog = false
+                    showInAppAuthScreen = true
+                },
+                onConnectWithSessionIdOrCookie = { rawInput ->
+                    openSessionDialog = false
+                    viewModel.connectWithSessionIdOrCookie(rawInput)
+                },
+                onClearError = {
+                    openSessionDialog = false
+                    viewModel.clearLoginError()
+                },
+            )
+        }
         return
     }
 
     val navController = rememberNavController()
-    val context = androidx.compose.ui.platform.LocalContext.current
+    val context = LocalContext.current
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->

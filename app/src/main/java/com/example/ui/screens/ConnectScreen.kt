@@ -1,13 +1,5 @@
 package com.example.ui.screens
 
-import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.net.Uri
-import android.webkit.CookieManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,36 +22,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.ManageSearch
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,27 +62,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
 import com.example.ui.theme.PlusJakartaFontFamily
 import com.example.ui.theme.PlumDeep
-import kotlinx.coroutines.delay
 
 @Composable
 fun ConnectScreen(
     isVerifying: Boolean,
     loginError: String?,
-    onCookiesCaptured: (cookieHeader: String, csrfToken: String, dsUserId: String) -> Unit,
+    openSessionDialogInitially: Boolean = false,
+    onOpenInAppAuth: () -> Unit,
     onConnectWithSessionIdOrCookie: (rawInput: String) -> Unit,
     onClearError: () -> Unit,
 ) {
-    var showInAppAuth by remember { mutableStateOf(false) }
-    var showSessionIdDialog by remember { mutableStateOf(false) }
+    var showSessionIdDialog by remember(openSessionDialogInitially) {
+        mutableStateOf(openSessionDialogInitially)
+    }
 
     Box(
         modifier = Modifier
@@ -192,7 +173,7 @@ fun ConnectScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "به‌دلیل محدودیت امنیتی سیستم‌عامل اندروید، هیچ اپی نمی‌تواند نشست اپلیکیشن نصب‌شده اینستاگرام را بخواند؛ می‌توانید از طریق احراز هویت درون‌برنامه‌ای یا مستقیم با Session ID متصل شوید.",
+                    text = "به‌دلیل محدودیت امنیتی هسته اندروید، حتی با دادن تمام مجوزها هیچ برنامه‌ای نمی‌تواند کوکی خصوصی برنامه نصب‌شده اینستاگرام را بخواند؛ می‌توانید از طریق احراز هویت درون‌برنامه‌ای یا مستقیم با Session ID متصل شوید.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -248,7 +229,7 @@ fun ConnectScreen(
                 Button(
                     onClick = {
                         onClearError()
-                        showInAppAuth = true
+                        onOpenInAppAuth()
                     },
                     enabled = !isVerifying,
                     shape = RoundedCornerShape(18.dp),
@@ -345,17 +326,6 @@ fun ConnectScreen(
             },
         )
     }
-
-    if (showInAppAuth) {
-        InstagramLoginWebViewDialog(
-            isVerifying = isVerifying,
-            onDismiss = { showInAppAuth = false },
-            onCookiesCaptured = { cookieHeader, csrf, userId ->
-                showInAppAuth = false
-                onCookiesCaptured(cookieHeader, csrf, userId)
-            },
-        )
-    }
 }
 
 @Composable
@@ -388,7 +358,7 @@ private fun SessionIdConnectDialog(
                         onValueChange = { input = it },
                         placeholder = {
                             Text(
-                                text = "sessionid=5829... یا فقط مقدار عددی/متنی",
+                                text = "sessionid=5829... یا فقط مقدار متنی",
                                 fontFamily = PlusJakartaFontFamily,
                             )
                         },
@@ -488,202 +458,4 @@ private fun FeatureBulletCard(
             }
         }
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@SuppressLint("SetJavaScriptEnabled")
-@Composable
-fun InstagramLoginWebViewDialog(
-    isVerifying: Boolean,
-    onDismiss: () -> Unit,
-    onCookiesCaptured: (cookieHeader: String, csrfToken: String, dsUserId: String) -> Unit,
-) {
-    var pageLoading by remember { mutableStateOf(true) }
-    var capturedOnce by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var statusTip by remember { mutableStateOf("احراز هویت مستقیم درون‌برنامه‌ای اینستاگرام") }
-
-    fun inspectCookiesAndComplete(forceNotifyMissing: Boolean = false) {
-        if (capturedOnce) return
-        val cm = CookieManager.getInstance()
-        val rawCookies = listOf(
-            cm.getCookie("https://www.instagram.com").orEmpty(),
-            cm.getCookie("https://instagram.com").orEmpty(),
-        ).firstOrNull { it.contains("sessionid=") }.orEmpty()
-
-        if (rawCookies.isNotBlank()) {
-            val map = rawCookies.split(";")
-                .map { it.trim() }
-                .mapNotNull { part ->
-                    val idx = part.indexOf('=')
-                    if (idx > 0) part.substring(0, idx).trim() to part.substring(idx + 1).trim()
-                    else null
-                }
-                .toMap()
-
-            val sessionId = map["sessionid"].orEmpty()
-            val dsUserId = map["ds_user_id"].orEmpty()
-            val csrfToken = map["csrftoken"].orEmpty()
-
-            if (sessionId.isNotBlank()) {
-                capturedOnce = true
-                cm.flush()
-                onCookiesCaptured(rawCookies, csrfToken, dsUserId)
-                return
-            }
-        }
-        if (forceNotifyMissing) {
-            statusTip = "هنوز ورود تکمیل نشده است. پس از ورود به حساب، اتصال خودکار انجام می‌شود."
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        while (!capturedOnce) {
-            delay(1000L)
-            inspectCookiesAndComplete(forceNotifyMissing = false)
-        }
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        BackHandler { onDismiss() }
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding(),
-            ) {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text(
-                                text = "اتصال به اینستاگرام",
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                text = statusTip,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    },
-                    navigationIcon = {
-                        IconButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.testTag("close_webview_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "بستن صفحه ورود",
-                            )
-                        }
-                    },
-                    actions = {
-                        IconButton(
-                            onClick = { webViewRef?.reload() },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "بارگذاری مجدد",
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = { inspectCookiesAndComplete(forceNotifyMissing = true) },
-                            enabled = !isVerifying,
-                            modifier = Modifier
-                                .padding(end = 8.dp)
-                                .testTag("verify_login_button"),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("تأیید اتصال", style = MaterialTheme.typography.labelMedium)
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ),
-                )
-
-                if (pageLoading) {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = CoralPrimary,
-                    )
-                }
-
-                AndroidView(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    factory = { context ->
-                        WebView(context).apply {
-                            webViewRef = this
-                            val cookieManager = CookieManager.getInstance()
-                            cookieManager.setAcceptCookie(true)
-                            cookieManager.setAcceptThirdPartyCookies(this, true)
-
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.databaseEnabled = true
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            // Strip "; wv" marker so Instagram renders smooth mobile login
-                            settings.userAgentString = settings.userAgentString
-                                .replace("; wv", "")
-                                .replace("Version/4.0 ", "")
-
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): Boolean {
-                                    val url = request?.url ?: return true
-                                    return !isAllowedLoginUri(url)
-                                }
-
-                                override fun onPageStarted(
-                                    view: WebView?,
-                                    url: String?,
-                                    favicon: Bitmap?,
-                                ) {
-                                    pageLoading = true
-                                }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    pageLoading = false
-                                    inspectCookiesAndComplete(forceNotifyMissing = false)
-                                }
-                            }
-
-                            loadUrl("https://www.instagram.com/accounts/login/")
-                        }
-                    },
-                )
-            }
-        }
-    }
-}
-
-private fun isAllowedLoginUri(uri: Uri): Boolean {
-    if (!uri.scheme.equals("https", ignoreCase = true)) return false
-    val host = uri.host?.lowercase() ?: return false
-    return host == "instagram.com" ||
-        host.endsWith(".instagram.com") ||
-        host == "cdninstagram.com" ||
-        host.endsWith(".cdninstagram.com") ||
-        host == "facebook.com" ||
-        host.endsWith(".facebook.com") ||
-        host == "meta.com" ||
-        host.endsWith(".meta.com") ||
-        host.endsWith(".fbcdn.net")
 }
