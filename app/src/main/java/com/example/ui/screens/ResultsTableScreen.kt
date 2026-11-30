@@ -6,7 +6,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -312,35 +312,46 @@ fun ResultsTableScreen(
                     )
                 }
             } else if (state.viewMode == ResultViewMode.TABLE) {
-                // Sticky Table Header + Virtualized LazyColumn Table
-                TableHeaderRow(scrollState = tableScrollState)
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-                LazyColumn(
+                val totalTableWidth = COL_AVATAR + COL_USER + COL_TEXT + COL_TIME + COL_LIKES + COL_REPLIES + COL_LINK + 24.dp
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .testTag("results_table_list"),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+                        .horizontalScroll(tableScrollState),
                 ) {
-                    items(
-                        items = state.displayedItems,
-                        key = { it.uniqueKey },
-                        contentType = { it.kind },
-                    ) { record ->
-                        TableDataRow(
-                            record = record,
-                            scrollState = tableScrollState,
-                            isCollapsed = record.itemId in state.collapsedParentIds,
-                            onToggleCollapse = { onToggleParentCollapsed(record.itemId) },
-                            onCopyLink = {
-                                clipboard.setText(AnnotatedString(record.referenceUrl))
-                                Toast.makeText(context, "لینک / شناسه کپی شد", Toast.LENGTH_SHORT).show()
-                            },
-                            onRowClick = { selectedRecord = record },
-                        )
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                        )
+                    Column(
+                        modifier = Modifier
+                            .width(totalTableWidth)
+                            .fillMaxHeight(),
+                    ) {
+                        TableHeaderRow()
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("results_table_list"),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                        ) {
+                            items(
+                                items = state.displayedItems,
+                                key = { it.uniqueKey },
+                                contentType = { it.kind },
+                            ) { record ->
+                                TableDataRow(
+                                    record = record,
+                                    isCollapsed = record.itemId in state.collapsedParentIds,
+                                    onToggleCollapse = { onToggleParentCollapsed(record.itemId) },
+                                    onCopyLink = {
+                                        clipboard.setText(AnnotatedString(record.referenceUrl))
+                                        Toast.makeText(context, "لینک / شناسه کپی شد", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onRowClick = { selectedRecord = record },
+                                )
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                )
+                            }
+                        }
                     }
                 }
             } else {
@@ -442,12 +453,11 @@ private val COL_REPLIES: Dp = 88.dp
 private val COL_LINK: Dp = 290.dp
 
 @Composable
-private fun TableHeaderRow(scrollState: ScrollState) {
+private fun TableHeaderRow() {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .horizontalScroll(scrollState)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -477,7 +487,6 @@ private fun HeaderCell(title: String, width: Dp) {
 @Composable
 private fun TableDataRow(
     record: ExtractedRecord,
-    scrollState: ScrollState,
     isCollapsed: Boolean,
     onToggleCollapse: () -> Unit,
     onCopyLink: () -> Unit,
@@ -495,7 +504,6 @@ private fun TableDataRow(
             .fillMaxWidth()
             .background(rowBg)
             .clickable(onClick = onRowClick)
-            .horizontalScroll(scrollState)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

@@ -44,6 +44,16 @@ class InstagramUrlParserTest {
     }
 
     @Test
+    fun parseReplyUrl_extractsReplyId() {
+        val parsed = InstagramUrlParser.parsePostOrCommentUrl(
+            "https://www.instagram.com/p/DdURPsZsMYj/c/18116096213055905/r/18099988877766655/",
+        )
+        assertNotNull(parsed)
+        assertEquals("DdURPsZsMYj", parsed?.shortcode)
+        assertEquals("18099988877766655", parsed?.commentId)
+    }
+
+    @Test
     fun parseInvalidUrl_returnsNull() {
         assertNull(InstagramUrlParser.parsePostOrCommentUrl("https://google.com/p/DdURPsZsMYj"))
         assertNull(InstagramUrlParser.parsePostOrCommentUrl("https://www.instagram.com/cristiano/"))

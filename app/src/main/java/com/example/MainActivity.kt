@@ -90,6 +90,9 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                     onSuccess = {},
                 )
             },
+            onConnectWithSessionIdOrCookie = { rawInput ->
+                viewModel.connectWithSessionIdOrCookie(rawInput)
+            },
             onClearError = viewModel::clearLoginError,
         )
         return

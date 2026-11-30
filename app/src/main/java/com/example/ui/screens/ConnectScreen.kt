@@ -32,12 +32,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -47,11 +50,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,10 +71,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -76,6 +86,7 @@ import com.example.R
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
+import com.example.ui.theme.PlusJakartaFontFamily
 import com.example.ui.theme.PlumDeep
 import kotlinx.coroutines.delay
 
@@ -84,9 +95,11 @@ fun ConnectScreen(
     isVerifying: Boolean,
     loginError: String?,
     onCookiesCaptured: (cookieHeader: String, csrfToken: String, dsUserId: String) -> Unit,
+    onConnectWithSessionIdOrCookie: (rawInput: String) -> Unit,
     onClearError: () -> Unit,
 ) {
-    var showWebLogin by remember { mutableStateOf(false) }
+    var showInAppAuth by remember { mutableStateOf(false) }
+    var showSessionIdDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -116,7 +129,6 @@ fun ConnectScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // Hero Artwork Card
                 Surface(
                     shape = RoundedCornerShape(28.dp),
                     tonalElevation = 4.dp,
@@ -170,25 +182,24 @@ fun ConnectScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(22.dp))
 
                 Text(
-                    text = "شروع سریع با اتصال حساب اینستاگرام",
+                    text = "اتصال سریع به حساب اینستاگرام",
                     style = MaterialTheme.typography.headlineSmall,
                     color = MaterialTheme.colorScheme.onBackground,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "برای استخراج کامل کامنت‌ها، زیرمجموعه پاسخ‌ها، لایک‌های پست و لایک‌های کامنت و همچنین جستجوی دقیق شناسه کامنت، ابتدا به حساب اینستاگرام خود متصل شوید.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "به‌دلیل محدودیت امنیتی سیستم‌عامل اندروید، هیچ اپی نمی‌تواند نشست اپلیکیشن نصب‌شده اینستاگرام را بخواند؛ می‌توانید از طریق احراز هویت درون‌برنامه‌ای یا مستقیم با Session ID متصل شوید.",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
 
-                // Feature Highlights
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -215,7 +226,7 @@ fun ConnectScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 24.dp),
+                    .padding(top = 20.dp),
             ) {
                 AnimatedVisibility(visible = loginError != null) {
                     Surface(
@@ -237,7 +248,7 @@ fun ConnectScreen(
                 Button(
                     onClick = {
                         onClearError()
-                        showWebLogin = true
+                        showInAppAuth = true
                     },
                     enabled = !isVerifying,
                     shape = RoundedCornerShape(18.dp),
@@ -247,7 +258,7 @@ fun ConnectScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(58.dp)
+                        .height(56.dp)
                         .testTag("connect_instagram_button"),
                 ) {
                     if (isVerifying) {
@@ -275,6 +286,32 @@ fun ConnectScreen(
                     }
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedButton(
+                    onClick = {
+                        onClearError()
+                        showSessionIdDialog = true
+                    },
+                    enabled = !isVerifying,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("connect_sessionid_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Key,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "اتصال مستقیم با Session ID یا کوکی",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
@@ -289,7 +326,7 @@ fun ConnectScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "ورود مستقیم در صفحه رسمی اینستاگرام • ذخیره رمزنگاری‌شده روی دستگاه",
+                        text = "بدون خروج به مرورگر خارجی • ذخیره رمزنگاری‌شده روی دستگاه",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -298,16 +335,103 @@ fun ConnectScreen(
         }
     }
 
-    if (showWebLogin) {
+    if (showSessionIdDialog) {
+        SessionIdConnectDialog(
+            isVerifying = isVerifying,
+            onDismiss = { showSessionIdDialog = false },
+            onSubmit = { raw ->
+                showSessionIdDialog = false
+                onConnectWithSessionIdOrCookie(raw)
+            },
+        )
+    }
+
+    if (showInAppAuth) {
         InstagramLoginWebViewDialog(
             isVerifying = isVerifying,
-            onDismiss = { showWebLogin = false },
+            onDismiss = { showInAppAuth = false },
             onCookiesCaptured = { cookieHeader, csrf, userId ->
-                showWebLogin = false
+                showInAppAuth = false
                 onCookiesCaptured(cookieHeader, csrf, userId)
             },
         )
     }
+}
+
+@Composable
+private fun SessionIdConnectDialog(
+    isVerifying: Boolean,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    var input by remember { mutableStateOf("") }
+    val clipboard = LocalClipboardManager.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "اتصال با Session ID / کوکی",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "مقدار sessionid یا رشته کامل کوکی اینستاگرام را وارد کنید تا بدون باز شدن صفحه ورود متصل شوید:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        placeholder = {
+                            Text(
+                                text = "sessionid=5829... یا فقط مقدار عددی/متنی",
+                                fontFamily = PlusJakartaFontFamily,
+                            )
+                        },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sessionid_input"),
+                    )
+                }
+                FilledTonalButton(
+                    onClick = {
+                        val clip = clipboard.getText()?.text.orEmpty().trim()
+                        if (clip.isNotEmpty()) input = clip
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentPaste,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("چسباندن از حافظه")
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmit(input) },
+                enabled = input.isNotBlank() && !isVerifying,
+                colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
+                modifier = Modifier.testTag("sessionid_submit_button"),
+            ) {
+                Text("اتصال فوری")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("انصراف")
+            }
+        },
+    )
 }
 
 @Composable
@@ -377,12 +501,16 @@ fun InstagramLoginWebViewDialog(
     var pageLoading by remember { mutableStateOf(true) }
     var capturedOnce by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var statusTip by remember { mutableStateOf("لطفاً وارد حساب اینستاگرام خود شوید") }
+    var statusTip by remember { mutableStateOf("احراز هویت مستقیم درون‌برنامه‌ای اینستاگرام") }
 
     fun inspectCookiesAndComplete(forceNotifyMissing: Boolean = false) {
         if (capturedOnce) return
         val cm = CookieManager.getInstance()
-        val rawCookies = cm.getCookie("https://www.instagram.com").orEmpty()
+        val rawCookies = listOf(
+            cm.getCookie("https://www.instagram.com").orEmpty(),
+            cm.getCookie("https://instagram.com").orEmpty(),
+        ).firstOrNull { it.contains("sessionid=") }.orEmpty()
+
         if (rawCookies.isNotBlank()) {
             val map = rawCookies.split(";")
                 .map { it.trim() }
@@ -397,7 +525,7 @@ fun InstagramLoginWebViewDialog(
             val dsUserId = map["ds_user_id"].orEmpty()
             val csrfToken = map["csrftoken"].orEmpty()
 
-            if (sessionId.isNotBlank() && dsUserId.isNotBlank()) {
+            if (sessionId.isNotBlank()) {
                 capturedOnce = true
                 cm.flush()
                 onCookiesCaptured(rawCookies, csrfToken, dsUserId)
@@ -405,14 +533,13 @@ fun InstagramLoginWebViewDialog(
             }
         }
         if (forceNotifyMissing) {
-            statusTip = "هنوز ورود تکمیل نشده است. لطفاً نام کاربری و رمز عبور خود را وارد کنید."
+            statusTip = "هنوز ورود تکمیل نشده است. پس از ورود به حساب، اتصال خودکار انجام می‌شود."
         }
     }
 
-    // Periodic check because Instagram uses SPA navigation after 2FA / login
     LaunchedEffect(Unit) {
         while (!capturedOnce) {
-            delay(1200L)
+            delay(1000L)
             inspectCookiesAndComplete(forceNotifyMissing = false)
         }
     }
@@ -510,6 +637,10 @@ fun InstagramLoginWebViewDialog(
                             settings.databaseEnabled = true
                             settings.useWideViewPort = true
                             settings.loadWithOverviewMode = true
+                            // Strip "; wv" marker so Instagram renders smooth mobile login
+                            settings.userAgentString = settings.userAgentString
+                                .replace("; wv", "")
+                                .replace("Version/4.0 ", "")
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(

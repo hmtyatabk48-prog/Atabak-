@@ -18,7 +18,7 @@ object InstagramUrlParser {
     )
 
     private val POST_PATH_REGEX =
-        Regex("^/(?:[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/c/(\\d+))?/?$")
+        Regex("^/(?:[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/comments|/c/(\\d+)(?:/r/(\\d+))?)?/?$")
 
     private val COMMENT_ID_REGEX = Regex("^\\d{10,25}$")
 
@@ -55,7 +55,8 @@ object InstagramUrlParser {
         val rawType = match.groupValues[1].lowercase()
         val normalizedType = if (rawType == "reels") "reel" else rawType
         val shortcode = match.groupValues[2]
-        val commentId = match.groupValues[3].takeIf { it.isNotBlank() }
+        val replyId = match.groupValues[4].takeIf { it.isNotBlank() }
+        val commentId = replyId ?: match.groupValues[3].takeIf { it.isNotBlank() }
 
         val mediaId = shortcodeToMediaId(shortcode)?.toString() ?: return null
         val canonicalPostUrl = "https://www.instagram.com/$normalizedType/$shortcode/"

@@ -141,6 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private var extractionJob: Job? = null
+    private var filterJob: Job? = null
     @Volatile
     private var latestSnapshot: List<ExtractedRecord> = emptyList()
 
@@ -164,6 +165,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess()
             } catch (e: Exception) {
                 _loginError.value = e.message ?: "خطا در اتصال به حساب اینستاگرام"
+            } finally {
+                _isVerifyingLogin.value = false
+            }
+        }
+    }
+
+    fun connectWithSessionIdOrCookie(rawInput: String, onSuccess: () -> Unit = {}) {
+        if (_isVerifyingLogin.value) return
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            _loginError.value = "لطفاً مقدار Session ID یا کوکی اینستاگرام را وارد کنید."
+            return
+        }
+        viewModelScope.launch {
+            _isVerifyingLogin.value = true
+            _loginError.value = null
+            try {
+                val account = apiClient.verifySession(cookieHeader = trimmed)
+                sessionRepository.saveAccount(account)
+                onSuccess()
+            } catch (e: Exception) {
+                _loginError.value = e.message ?: "سشن آیدی واردشده معتبر نیست."
             } finally {
                 _isVerifyingLogin.value = false
             }
@@ -365,6 +388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun setActiveBatch(batch: ExtractionBatch) {
+        filterJob?.cancel()
         _resultsState.value = ResultsUiState(
             batch = batch,
             displayedItems = computeDisplayedItems(
@@ -379,24 +403,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateResultsFilter(query: String) {
-        _resultsState.update { state ->
-            val updated = state.copy(filterQuery = query)
-            updated.copy(displayedItems = recomputeFromState(updated))
-        }
+        _resultsState.update { it.copy(filterQuery = query) }
+        recomputeResultsAsync()
     }
 
     fun updateKindFilter(kind: ExtractedItemKind?) {
-        _resultsState.update { state ->
-            val updated = state.copy(kindFilter = kind)
-            updated.copy(displayedItems = recomputeFromState(updated))
-        }
+        _resultsState.update { it.copy(kindFilter = kind) }
+        recomputeResultsAsync()
     }
 
     fun updateSortOrder(order: ResultSortOrder) {
-        _resultsState.update { state ->
-            val updated = state.copy(sortOrder = order)
-            updated.copy(displayedItems = recomputeFromState(updated))
-        }
+        _resultsState.update { it.copy(sortOrder = order) }
+        recomputeResultsAsync()
     }
 
     fun updateViewMode(mode: ResultViewMode) {
@@ -410,20 +428,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 state.collapsedParentIds + parentCommentId
             }
-            val updated = state.copy(collapsedParentIds = nextCollapsed)
-            updated.copy(displayedItems = recomputeFromState(updated))
+            state.copy(collapsedParentIds = nextCollapsed)
         }
+        recomputeResultsAsync()
     }
 
-    private fun recomputeFromState(state: ResultsUiState): List<ExtractedRecord> {
-        val batch = state.batch ?: return emptyList()
-        return computeDisplayedItems(
-            batch = batch,
-            filterQuery = state.filterQuery,
-            kindFilter = state.kindFilter,
-            sortOrder = state.sortOrder,
-            collapsedParentIds = state.collapsedParentIds,
-        )
+    private fun recomputeResultsAsync() {
+        val snapshotState = _resultsState.value
+        val batch = snapshotState.batch ?: return
+        filterJob?.cancel()
+        filterJob = viewModelScope.launch {
+            val computed = withContext(Dispatchers.Default) {
+                computeDisplayedItems(
+                    batch = batch,
+                    filterQuery = snapshotState.filterQuery,
+                    kindFilter = snapshotState.kindFilter,
+                    sortOrder = snapshotState.sortOrder,
+                    collapsedParentIds = snapshotState.collapsedParentIds,
+                )
+            }
+            _resultsState.update { it.copy(displayedItems = computed) }
+        }
     }
 
     private fun computeDisplayedItems(
