@@ -27,11 +27,13 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,9 +71,11 @@ import com.example.util.PersianDateFormatter
 @Composable
 fun HomeScreen(
     account: InstagramAccount,
+    accountCount: Int,
     recentBatches: List<ExtractionBatch>,
     onOpenExtract: () -> Unit,
     onOpenSearch: () -> Unit,
+    onOpenAccounts: () -> Unit,
     onOpenBatch: (String) -> Unit,
     onDeleteBatch: (String) -> Unit,
     onDisconnect: () -> Unit,
@@ -100,6 +104,8 @@ fun HomeScreen(
                 item(key = "header") {
                     ConnectedAccountHeader(
                         account = account,
+                        accountCount = accountCount,
+                        onOpenAccounts = onOpenAccounts,
                         onDisconnectClick = { showLogoutConfirm = true },
                     )
                 }
@@ -290,6 +296,8 @@ fun HomeScreen(
 @Composable
 private fun ConnectedAccountHeader(
     account: InstagramAccount,
+    accountCount: Int,
+    onOpenAccounts: () -> Unit,
     onDisconnectClick: () -> Unit,
 ) {
     Surface(
@@ -297,92 +305,118 @@ private fun ConnectedAccountHeader(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
         shadowElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onOpenAccounts),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (account.profilePicUrl.isNotBlank()) {
-                AsyncImage(
-                    model = account.profilePicUrl,
-                    contentDescription = "آواتار ${account.username}",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Person,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (account.profilePicUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = account.profilePicUrl,
+                        contentDescription = "آواتار ${account.username}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape),
                     )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "اینستاکامینت",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Surface(
-                        color = EmeraldConnected.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(50),
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(EmeraldConnected),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "متصل",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = EmeraldConnected,
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Person,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
                     }
                 }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "@${account.username}" +
-                        if (account.fullName.isNotBlank()) " • ${account.fullName}" else "",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = PlusJakartaFontFamily,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "اینستاکامینت",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = EmeraldConnected.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(50),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldConnected),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "متصل",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldConnected,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "@${account.username}" +
+                            if (account.fullName.isNotBlank()) " • ${account.fullName}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = PlusJakartaFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(
+                    onClick = onDisconnectClick,
+                    modifier = Modifier.testTag("disconnect_account_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                        contentDescription = "خروج از حساب اینستاگرام",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
-            IconButton(
-                onClick = onDisconnectClick,
-                modifier = Modifier.testTag("disconnect_account_button"),
+            Spacer(modifier = Modifier.height(10.dp))
+
+            FilledTonalButton(
+                onClick = onOpenAccounts,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_accounts_button"),
             ) {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                    contentDescription = "خروج از حساب اینستاگرام",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    imageVector = Icons.Rounded.ManageAccounts,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "بخش حساب کاربری ($accountCount حساب ثبت‌شده • کپی و آپدیت سشن)",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

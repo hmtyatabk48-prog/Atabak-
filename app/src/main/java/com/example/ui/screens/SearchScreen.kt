@@ -574,7 +574,10 @@ private fun SearchResultCard(
                 Spacer(modifier = Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     result.replies.forEach { reply ->
-                        ReplyMiniRow(reply = reply)
+                        ReplyMiniRow(
+                            reply = reply,
+                            onCopyLink = { onCopy(reply.referenceUrl) },
+                        )
                     }
                 }
             }
@@ -583,7 +586,10 @@ private fun SearchResultCard(
 }
 
 @Composable
-private fun ReplyMiniRow(reply: ExtractedRecord) {
+private fun ReplyMiniRow(
+    reply: ExtractedRecord,
+    onCopyLink: () -> Unit,
+) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f),
@@ -622,6 +628,41 @@ private fun ReplyMiniRow(reply: ExtractedRecord) {
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (reply.referenceUrl.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onCopyLink),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    text = reply.referenceUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = PlusJakartaFontFamily,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "کپی لینک پاسخ",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }

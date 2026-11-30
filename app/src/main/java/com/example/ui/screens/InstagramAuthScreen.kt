@@ -93,6 +93,7 @@ private const val DESKTOP_CHROME_UA = InstagramApiClient.WEB_DESKTOP_USER_AGENT
 fun InstagramAuthScreen(
     isVerifying: Boolean,
     loginError: String?,
+    clearCookiesOnStart: Boolean = false,
     onClearError: () -> Unit,
     onBack: () -> Unit,
     onSwitchToSessionId: () -> Unit,
@@ -402,7 +403,16 @@ fun InstagramAuthScreen(
                             }
                         }
 
-                        loadUrl("https://www.instagram.com/accounts/login/")
+                        if (clearCookiesOnStart) {
+                            cookieManager.removeAllCookies {
+                                cookieManager.flush()
+                                post {
+                                    loadUrl("https://www.instagram.com/accounts/login/")
+                                }
+                            }
+                        } else {
+                            loadUrl("https://www.instagram.com/accounts/login/")
+                        }
                     }
                 },
             )

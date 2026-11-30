@@ -26,6 +26,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.ExtractScreen
 import com.example.ui.screens.HomeScreen
@@ -42,6 +43,12 @@ object AppRoutes {
     const val ROUTE_EXTRACT = "extract"
     const val ROUTE_RESULTS = "results"
     const val ROUTE_SEARCH = "search"
+    const val ROUTE_ACCOUNTS = "accounts"
+}
+
+private sealed interface AccountAuthOverlay {
+    data object AddNew : AccountAuthOverlay
+    data class UpdateExisting(val userId: String) : AccountAuthOverlay
 }
 
 class MainActivity : ComponentActivity() {
@@ -65,6 +72,7 @@ class MainActivity : ComponentActivity() {
 fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
     val isSessionInitialized by viewModel.isSessionInitialized.collectAsStateWithLifecycle()
     val account by viewModel.accountState.collectAsStateWithLifecycle()
+    val savedAccounts by viewModel.savedAccounts.collectAsStateWithLifecycle()
     val isVerifyingLogin by viewModel.isVerifyingLogin.collectAsStateWithLifecycle()
     val loginError by viewModel.loginError.collectAsStateWithLifecycle()
     val recentBatches by viewModel.recentBatches.collectAsStateWithLifecycle()
@@ -91,6 +99,7 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
             InstagramAuthScreen(
                 isVerifying = isVerifyingLogin,
                 loginError = loginError,
+                clearCookiesOnStart = false,
                 onClearError = { viewModel.clearLoginError() },
                 onBack = {
                     viewModel.clearLoginError()
@@ -136,6 +145,7 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
 
     val navController = rememberNavController()
     val context = LocalContext.current
+    var accountAuthOverlay by remember { mutableStateOf<AccountAuthOverlay?>(null) }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
@@ -155,6 +165,40 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    val currentOverlay = accountAuthOverlay
+    if (currentOverlay != null) {
+        val replaceUserId = (currentOverlay as? AccountAuthOverlay.UpdateExisting)?.userId
+        InstagramAuthScreen(
+            isVerifying = isVerifyingLogin,
+            loginError = loginError,
+            clearCookiesOnStart = true,
+            onClearError = { viewModel.clearLoginError() },
+            onBack = {
+                viewModel.clearLoginError()
+                accountAuthOverlay = null
+            },
+            onSwitchToSessionId = {
+                viewModel.clearLoginError()
+                accountAuthOverlay = null
+            },
+            onCookiesCaptured = { cookieHeader, csrfToken, dsUserId, userAgent, webViewHint ->
+                viewModel.onInstagramCookiesCaptured(
+                    cookieHeader = cookieHeader,
+                    csrfToken = csrfToken,
+                    dsUserId = dsUserId,
+                    userAgent = userAgent,
+                    webViewHint = webViewHint,
+                    replaceUserId = replaceUserId,
+                    onSuccess = {
+                        accountAuthOverlay = null
+                        Toast.makeText(context, "حساب کاربری با موفقیت ثبت شد", Toast.LENGTH_SHORT).show()
+                    },
+                )
+            },
+        )
+        return
+    }
+
     NavHost(
         navController = navController,
         startDestination = AppRoutes.ROUTE_HOME,
@@ -162,6 +206,7 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
         composable(AppRoutes.ROUTE_HOME) {
             HomeScreen(
                 account = activeAccount,
+                accountCount = savedAccounts.size,
                 recentBatches = recentBatches,
                 onOpenExtract = {
                     viewModel.resetExtractFlow()
@@ -170,11 +215,47 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
                 onOpenSearch = {
                     navController.navigate(AppRoutes.ROUTE_SEARCH)
                 },
+                onOpenAccounts = {
+                    viewModel.clearLoginError()
+                    navController.navigate(AppRoutes.ROUTE_ACCOUNTS)
+                },
                 onOpenBatch = { batchId ->
                     navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
                 },
                 onDeleteBatch = viewModel::deleteBatch,
                 onDisconnect = viewModel::disconnectAccount,
+            )
+        }
+
+        composable(AppRoutes.ROUTE_ACCOUNTS) {
+            AccountsScreen(
+                accounts = savedAccounts,
+                activeUserId = activeAccount.userId,
+                isVerifying = isVerifyingLogin,
+                loginError = loginError,
+                onClearError = viewModel::clearLoginError,
+                onAddAccountViaWebView = {
+                    accountAuthOverlay = AccountAuthOverlay.AddNew
+                },
+                onAddAccountViaSessionId = { raw ->
+                    viewModel.connectWithSessionIdOrCookie(rawInput = raw) {
+                        Toast.makeText(context, "حساب جدید با موفقیت اضافه شد", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onSelectActive = viewModel::selectActiveAccount,
+                onUpdateSessionViaWebView = { acc ->
+                    accountAuthOverlay = AccountAuthOverlay.UpdateExisting(acc.userId)
+                },
+                onUpdateSessionViaInput = { targetUserId, rawSession ->
+                    viewModel.connectWithSessionIdOrCookie(
+                        rawInput = rawSession,
+                        replaceUserId = targetUserId,
+                    ) {
+                        Toast.makeText(context, "سشن آیدی حساب به‌روزرسانی شد", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDeleteAccount = viewModel::deleteSavedAccount,
+                onNavigateBack = { navController.popBackStack() },
             )
         }
 

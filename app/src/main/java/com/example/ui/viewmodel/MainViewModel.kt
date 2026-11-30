@@ -105,11 +105,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSessionInitialized = MutableStateFlow(false)
     val isSessionInitialized: StateFlow<Boolean> = _isSessionInitialized.asStateFlow()
 
-    val accountState: StateFlow<InstagramAccount?> = sessionRepository.accountFlow
-        .map { acc ->
+    private val accountsStoreState = sessionRepository.accountsStateFlow
+        .map { store ->
             _isSessionInitialized.value = true
-            acc
+            store
         }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = com.example.data.local.AccountsStoreState(),
+        )
+
+    val savedAccounts: StateFlow<List<InstagramAccount>> = accountsStoreState
+        .map { it.accounts }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptyList(),
+        )
+
+    val accountState: StateFlow<InstagramAccount?> = accountsStoreState
+        .map { it.activeAccount }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
@@ -156,6 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         dsUserId: String,
         userAgent: String = InstagramApiClient.WEB_DESKTOP_USER_AGENT,
         webViewHint: WebViewUserHint? = null,
+        replaceUserId: String? = null,
         onSuccess: () -> Unit,
     ) {
         if (_isVerifyingLogin.value) return
@@ -170,7 +187,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     userAgent = userAgent,
                     webViewHint = webViewHint,
                 )
-                sessionRepository.saveAccount(account)
+                sessionRepository.saveOrUpdateAccount(
+                    account = account,
+                    replaceUserId = replaceUserId,
+                    setAsActive = true,
+                )
                 onSuccess()
             } catch (e: Exception) {
                 _loginError.value = e.message ?: "خطا در اتصال به حساب اینستاگرام"
@@ -180,7 +201,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun connectWithSessionIdOrCookie(rawInput: String, onSuccess: () -> Unit = {}) {
+    fun connectWithSessionIdOrCookie(
+        rawInput: String,
+        replaceUserId: String? = null,
+        onSuccess: () -> Unit = {},
+    ) {
         if (_isVerifyingLogin.value) return
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
@@ -192,13 +217,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _loginError.value = null
             try {
                 val account = apiClient.verifySession(cookieHeader = trimmed)
-                sessionRepository.saveAccount(account)
+                sessionRepository.saveOrUpdateAccount(
+                    account = account,
+                    replaceUserId = replaceUserId,
+                    setAsActive = true,
+                )
                 onSuccess()
             } catch (e: Exception) {
                 _loginError.value = e.message ?: "سشن آیدی واردشده معتبر نیست."
             } finally {
                 _isVerifyingLogin.value = false
             }
+        }
+    }
+
+    fun selectActiveAccount(userId: String) {
+        viewModelScope.launch {
+            sessionRepository.setActiveAccount(userId)
+            _events.emit(UiEvent.ShowMessage("حساب فعال تغییر یافت"))
+        }
+    }
+
+    fun deleteSavedAccount(userId: String) {
+        viewModelScope.launch {
+            val isDeletingActive = accountState.value?.userId == userId
+            if (isDeletingActive) {
+                extractionJob?.cancel()
+            }
+            sessionRepository.deleteAccount(userId)
+            _events.emit(UiEvent.ShowMessage("حساب کاربری حذف شد"))
         }
     }
 

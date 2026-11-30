@@ -34,12 +34,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SubdirectoryArrowLeft
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material.icons.rounded.Verified
@@ -65,11 +68,13 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -81,19 +86,71 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
+import com.example.domain.model.ExtractionBatch
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
+import com.example.ui.theme.EmeraldConnected
 import com.example.ui.theme.IndigoSecondary
 import com.example.ui.theme.PlusJakartaFontFamily
 import com.example.ui.viewmodel.ResultSortOrder
 import com.example.ui.viewmodel.ResultViewMode
 import com.example.ui.viewmodel.ResultsUiState
 import com.example.util.CsvExporter
+import com.example.util.ExcelXlsxExporter
+import com.example.util.HtmlReportExporter
 import com.example.util.InstagramUrlParser
+import com.example.util.JsonExporter
 import com.example.util.PersianDateFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private enum class ExportFormat(
+    val titleFa: String,
+    val subtitleFa: String,
+    val extension: String,
+    val mimeType: String,
+    val accent: Color,
+    val icon: ImageVector,
+) {
+    XLSX(
+        titleFa = "اکسل حرفه‌ای (XLSX)",
+        subtitleFa = "کاربرگ واقعی اکسل با راست‌به‌چپ فارسی و ستون‌های مرتب",
+        extension = "xlsx",
+        mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        accent = Color(0xFF10B981),
+        icon = Icons.Rounded.TableChart,
+    ),
+    HTML(
+        titleFa = "گزارش وب تعاملی (HTML)",
+        subtitleFa = "صفحه وب انیمیشنی با جستجو، فیلتر، تم تاریک/روشن و کپی لینک",
+        extension = "html",
+        mimeType = "text/html",
+        accent = Color(0xFFFF4D6D),
+        icon = Icons.Rounded.Language,
+    ),
+    JSON(
+        titleFa = "خروجی ساختاریافته (JSON)",
+        subtitleFa = "فرمت کامل داده‌ها برای برنامه‌نویسی، بایگانی و تحلیل",
+        extension = "json",
+        mimeType = "application/json",
+        accent = Color(0xFF7C5CFF),
+        icon = Icons.Rounded.Code,
+    ),
+    CSV(
+        titleFa = "جدول متنی (CSV)",
+        subtitleFa = "فایل سبک با کدگذاری UTF-8 برای اکسل و گوگل‌شیت",
+        extension = "csv",
+        mimeType = "text/csv",
+        accent = Color(0xFFFF9F1C),
+        icon = Icons.Rounded.FileDownload,
+    ),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,23 +168,85 @@ fun ResultsTableScreen(
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
     val tableScrollState = rememberScrollState()
     var selectedRecord by remember { mutableStateOf<ExtractedRecord?>(null) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    var pendingSaveFormat by remember { mutableStateOf(ExportFormat.XLSX) }
 
-    val exportCsvLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv"),
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
     ) { uri ->
         val batch = state.batch ?: return@rememberLauncherForActivityResult
         if (uri != null) {
-            runCatching {
-                val csv = CsvExporter.toCsv(batch)
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(csv.toByteArray(Charsets.UTF_8))
+            coroutineScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            when (pendingSaveFormat) {
+                                ExportFormat.XLSX -> ExcelXlsxExporter.writeXlsx(batch, out)
+                                ExportFormat.JSON -> out.write(JsonExporter.toJson(batch).toByteArray(Charsets.UTF_8))
+                                ExportFormat.HTML -> out.write(HtmlReportExporter.toHtml(batch).toByteArray(Charsets.UTF_8))
+                                ExportFormat.CSV -> out.write(CsvExporter.toCsv(batch).toByteArray(Charsets.UTF_8))
+                            }
+                        } ?: error("Output stream unavailable")
+                    }
                 }
-            }.onSuccess {
-                Toast.makeText(context, "فایل اکسل (CSV) با موفقیت ذخیره شد", Toast.LENGTH_SHORT).show()
+                res.onSuccess {
+                    Toast.makeText(
+                        context,
+                        "${pendingSaveFormat.titleFa} با موفقیت ذخیره شد",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }.onFailure {
+                    Toast.makeText(context, "خطا در ذخیره‌سازی فایل", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    fun shareOrOpenExport(batch: ExtractionBatch, format: ExportFormat, openDirectly: Boolean) {
+        coroutineScope.launch {
+            val fileResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                    val file = File(dir, "instacomment_${batch.shortcode}.${format.extension}")
+                    file.outputStream().use { out ->
+                        when (format) {
+                            ExportFormat.XLSX -> ExcelXlsxExporter.writeXlsx(batch, out)
+                            ExportFormat.JSON -> out.write(JsonExporter.toJson(batch).toByteArray(Charsets.UTF_8))
+                            ExportFormat.HTML -> out.write(HtmlReportExporter.toHtml(batch).toByteArray(Charsets.UTF_8))
+                            ExportFormat.CSV -> out.write(CsvExporter.toCsv(batch).toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }
+            }
+            fileResult.onSuccess { uri ->
+                val intent = if (openDirectly) {
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, format.mimeType)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                } else {
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = format.mimeType
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                runCatching {
+                    context.startActivity(
+                        Intent.createChooser(
+                            intent,
+                            if (openDirectly) "باز کردن ${format.titleFa}" else "اشتراک‌گذاری ${format.titleFa}",
+                        ),
+                    )
+                }.onFailure {
+                    Toast.makeText(context, "برنامه‌ای برای باز کردن این فرمت یافت نشد؛ از گزینه ذخیره استفاده کنید.", Toast.LENGTH_SHORT).show()
+                }
             }.onFailure {
-                Toast.makeText(context, "خطا در ذخیره‌سازی فایل", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "خطا در آماده‌سازی فایل خروجی", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -184,16 +303,13 @@ fun ResultsTableScreen(
                         )
                     }
                     IconButton(
-                        onClick = {
-                            val shortcode = state.batch?.shortcode ?: "export"
-                            exportCsvLauncher.launch("instacomment_$shortcode.csv")
-                        },
+                        onClick = { showExportDialog = true },
                         enabled = state.batch != null,
-                        modifier = Modifier.testTag("export_csv_button"),
+                        modifier = Modifier.testTag("export_menu_button"),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.FileDownload,
-                            contentDescription = "خروجی اکسل CSV",
+                            contentDescription = "خروجی اکسل، JSON و HTML",
                         )
                     }
                 },
@@ -390,7 +506,7 @@ fun ResultsTableScreen(
             onDismiss = { selectedRecord = null },
             onCopyLink = {
                 clipboard.setText(AnnotatedString(record.referenceUrl))
-                Toast.makeText(context, "لینک کپی شد", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "لینک مستقیم کپی شد", Toast.LENGTH_SHORT).show()
             },
             onInspectInSearch = {
                 selectedRecord = null
@@ -404,6 +520,22 @@ fun ResultsTableScreen(
                         )
                     }
                 }
+            },
+        )
+    }
+
+    if (showExportDialog && state.batch != null) {
+        val batch = state.batch
+        ExportFormatsDialog(
+            onDismiss = { showExportDialog = false },
+            onSaveFile = { format ->
+                showExportDialog = false
+                pendingSaveFormat = format
+                createDocumentLauncher.launch("instacomment_${batch.shortcode}.${format.extension}")
+            },
+            onShareOrOpen = { format, openDirectly ->
+                showExportDialog = false
+                shareOrOpenExport(batch, format, openDirectly)
             },
         )
     }
@@ -789,13 +921,41 @@ private fun TreeRecordCard(
                         )
                     }
                 }
-                IconButton(onClick = onCopyLink, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "کپی لینک",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
+            }
+
+            if (record.referenceUrl.isNotBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCopyLink),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = record.referenceUrl,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = PlusJakartaFontFamily,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "کپی لینک مستقیم",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
@@ -885,14 +1045,30 @@ private fun RecordDetailDialog(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onCopyLink),
                 ) {
-                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                        Text(
-                            text = record.referenceUrl,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = PlusJakartaFontFamily,
-                            modifier = Modifier.padding(10.dp),
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = record.referenceUrl,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = PlusJakartaFontFamily,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "کپی لینک مستقیم",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -930,6 +1106,119 @@ private fun RecordDetailDialog(
             }
         },
         dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("بستن")
+            }
+        },
+    )
+}
+
+@Composable
+private fun ExportFormatsDialog(
+    onDismiss: () -> Unit,
+    onSaveFile: (ExportFormat) -> Unit,
+    onShareOrOpen: (ExportFormat, Boolean) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "خروجی گزارش استخراج",
+                style = MaterialTheme.typography.titleLarge,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "فرمت دلخواه خود را برای ذخیره در گوشی یا اشتراک‌گذاری / باز کردن فوری انتخاب کنید:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ExportFormat.entries.forEach { format ->
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = format.accent.copy(alpha = 0.09f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(format.accent.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        imageVector = format.icon,
+                                        contentDescription = null,
+                                        tint = format.accent,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = format.titleFa,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = format.subtitleFa,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onSaveFile(format) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FileDownload,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("ذخیره", style = MaterialTheme.typography.labelMedium)
+                                }
+                                Button(
+                                    onClick = {
+                                        onShareOrOpen(format, format == ExportFormat.HTML)
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = if (format == ExportFormat.HTML) {
+                                            Icons.AutoMirrored.Rounded.OpenInNew
+                                        } else {
+                                            Icons.Rounded.Share
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (format == ExportFormat.HTML) "باز کردن" else "ارسال",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("بستن")
             }

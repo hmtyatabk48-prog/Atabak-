@@ -59,7 +59,17 @@ data class InstagramAccount(
     val sessionCookie: String,
     val csrfToken: String,
     val connectedAtMillis: Long,
-)
+) {
+    fun extractSessionId(): String {
+        return sessionCookie.split(";")
+            .asSequence()
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("sessionid=", ignoreCase = true) }
+            ?.substringAfter("=")
+            ?.trim('"', '\'', ' ')
+            .orEmpty()
+    }
+}
 
 data class ParsedInstagramUrl(
     val postType: String, // "p", "reel", "tv"
