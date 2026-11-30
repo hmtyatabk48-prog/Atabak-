@@ -90,18 +90,23 @@ fun InstaCommentRoot(viewModel: MainViewModel = viewModel()) {
         if (showInAppAuthScreen) {
             InstagramAuthScreen(
                 isVerifying = isVerifyingLogin,
-                onBack = { showInAppAuthScreen = false },
+                loginError = loginError,
+                onClearError = { viewModel.clearLoginError() },
+                onBack = {
+                    viewModel.clearLoginError()
+                    showInAppAuthScreen = false
+                },
                 onSwitchToSessionId = {
+                    viewModel.clearLoginError()
                     showInAppAuthScreen = false
                     openSessionDialog = true
                 },
                 onCookiesCaptured = { cookieHeader, csrfToken, dsUserId ->
-                    showInAppAuthScreen = false
                     viewModel.onInstagramCookiesCaptured(
                         cookieHeader = cookieHeader,
                         csrfToken = csrfToken,
                         dsUserId = dsUserId,
-                        onSuccess = {},
+                        onSuccess = { showInAppAuthScreen = false },
                     )
                 },
             )

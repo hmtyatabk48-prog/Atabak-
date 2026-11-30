@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
@@ -11,6 +14,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
@@ -20,6 +24,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,10 +36,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -53,10 +62,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.ui.theme.CoralPrimary
+import com.example.ui.theme.EmeraldConnected
 import kotlinx.coroutines.delay
 
 private const val MOBILE_CHROME_UA =
@@ -72,60 +85,71 @@ private const val DESKTOP_CHROME_UA =
 @Composable
 fun InstagramAuthScreen(
     isVerifying: Boolean,
+    loginError: String?,
+    onClearError: () -> Unit,
     onBack: () -> Unit,
     onSwitchToSessionId: () -> Unit,
     onCookiesCaptured: (cookieHeader: String, csrfToken: String, dsUserId: String) -> Unit,
 ) {
     BackHandler { onBack() }
 
+    val context = LocalContext.current
     var pageProgress by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
     var desktopMode by remember { mutableStateOf(true) }
-    var capturedOnce by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var loadErrorText by remember { mutableStateOf<String?>(null) }
+    var inlineWarningText by remember { mutableStateOf<String?>(null) }
     var showSlowWarning by remember { mutableStateOf(false) }
-    var statusTip by remember { mutableStateOf("ورود مستقیم درون‌برنامه‌ای اینستاگرام") }
+    var hasDetectedSession by remember { mutableStateOf(false) }
 
-    fun inspectCookiesAndComplete(forceNotifyMissing: Boolean = false) {
-        if (capturedOnce) return
-        val cm = CookieManager.getInstance()
-        val rawCookies = listOf(
-            cm.getCookie("https://www.instagram.com").orEmpty(),
-            cm.getCookie("https://instagram.com").orEmpty(),
-            cm.getCookie("https://i.instagram.com").orEmpty(),
-        ).firstOrNull { it.contains("sessionid=") }.orEmpty()
+    fun refreshSessionIndicatorOnly() {
+        val cookies = readMergedInstagramCookies()
+        hasDetectedSession = !cookies["sessionid"].isNullOrBlank()
+    }
 
-        if (rawCookies.isNotBlank()) {
-            val map = rawCookies.split(";")
-                .map { it.trim() }
-                .mapNotNull { part ->
-                    val idx = part.indexOf('=')
-                    if (idx > 0) part.substring(0, idx).trim() to part.substring(idx + 1).trim()
-                    else null
-                }
-                .toMap()
-
-            val sessionId = map["sessionid"].orEmpty()
-            val dsUserId = map["ds_user_id"].orEmpty()
-            val csrfToken = map["csrftoken"].orEmpty()
-
-            if (sessionId.isNotBlank()) {
-                capturedOnce = true
-                cm.flush()
-                onCookiesCaptured(rawCookies, csrfToken, dsUserId)
-                return
-            }
-        }
-        if (forceNotifyMissing) {
-            statusTip = "هنوز ورود تکمیل نشده است. پس از لاگین، تأیید خودکار انجام می‌شود."
+    fun copySessionIdToClipboard(sessionId: String) {
+        runCatching {
+            val clipboardManager =
+                context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = ClipData.newPlainText("Instagram Session ID", sessionId)
+            clipboardManager.setPrimaryClip(clip)
+            Toast.makeText(
+                context,
+                "سشن آیدی در کلیپ‌بورد ذخیره شد",
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
+    fun confirmAndFinishLogin() {
+        onClearError()
+        inlineWarningText = null
+        val cm = CookieManager.getInstance()
+        cm.flush()
+
+        val cookies = readMergedInstagramCookies()
+        val sessionId = cookies["sessionid"].orEmpty()
+        if (sessionId.isBlank()) {
+            inlineWarningText =
+                "هنوز ورود کامل نشده است. لطفاً ورود و تأیید دو مرحله‌ای را تمام کنید و سپس دکمه «تأیید» را بزنید."
+            return
+        }
+
+        // Copy sessionid to clipboard right as the user confirms login
+        copySessionIdToClipboard(sessionId)
+
+        val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        val csrfToken = cookies["csrftoken"].orEmpty()
+        val dsUserId = cookies["ds_user_id"].orEmpty()
+        onCookiesCaptured(cookieHeader, csrfToken, dsUserId)
+    }
+
+    // Passively update UI status badge only — NEVER auto-close or auto-exit this screen.
     LaunchedEffect(Unit) {
-        while (!capturedOnce) {
-            delay(1000L)
-            inspectCookiesAndComplete(forceNotifyMissing = false)
+        while (true) {
+            refreshSessionIndicatorOnly()
+            delay(1500L)
         }
     }
 
@@ -133,7 +157,7 @@ fun InstagramAuthScreen(
         if (isLoading) {
             showSlowWarning = false
             delay(10000L)
-            if (isLoading && !capturedOnce) {
+            if (isLoading) {
                 showSlowWarning = true
             }
         } else {
@@ -153,19 +177,28 @@ fun InstagramAuthScreen(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .imePadding(),
     ) {
         TopAppBar(
             title = {
                 Column {
                     Text(
-                        text = "اتصال به اینستاگرام",
+                        text = "ورود به اینستاگرام",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = statusTip,
+                        text = if (hasDetectedSession) {
+                            "ورود شناسایی شد • پس از اتمام مراحل، «تأیید» را بزنید"
+                        } else {
+                            "تا زدن دکمه «تأیید» در همین صفحه می‌مانید"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (hasDetectedSession) {
+                            EmeraldConnected
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
             },
@@ -185,6 +218,7 @@ fun InstagramAuthScreen(
                     onClick = {
                         desktopMode = !desktopMode
                         loadErrorText = null
+                        inlineWarningText = null
                         webViewRef?.let { wv ->
                             wv.settings.userAgentString =
                                 if (desktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
@@ -200,6 +234,7 @@ fun InstagramAuthScreen(
                 IconButton(
                     onClick = {
                         loadErrorText = null
+                        inlineWarningText = null
                         webViewRef?.reload()
                     },
                 ) {
@@ -207,21 +242,6 @@ fun InstagramAuthScreen(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "بارگذاری مجدد",
                     )
-                }
-                FilledTonalButton(
-                    onClick = { inspectCookiesAndComplete(forceNotifyMissing = true) },
-                    enabled = !isVerifying,
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .testTag("verify_login_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CheckCircle,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("تأیید", style = MaterialTheme.typography.labelMedium)
                 }
             },
             colors = TopAppBarDefaults.topAppBarColors(
@@ -237,7 +257,8 @@ fun InstagramAuthScreen(
             )
         }
 
-        AnimatedVisibility(visible = loadErrorText != null || showSlowWarning) {
+        val bannerError = loginError ?: inlineWarningText ?: loadErrorText
+        AnimatedVisibility(visible = bannerError != null || showSlowWarning) {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 shape = RoundedCornerShape(0.dp),
@@ -251,7 +272,7 @@ fun InstagramAuthScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = loadErrorText
+                        text = bannerError
                             ?: "بارگذاری صفحه کند است؛ در صورت نیاز VPN را بررسی کنید یا با Session ID متصل شوید.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
@@ -272,8 +293,8 @@ fun InstagramAuthScreen(
         ) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    WebView(context).apply {
+                factory = { ctx ->
+                    WebView(ctx).apply {
                         webViewRef = this
                         setBackgroundColor(android.graphics.Color.WHITE)
                         setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -326,7 +347,7 @@ fun InstagramAuthScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 isLoading = false
-                                inspectCookiesAndComplete(forceNotifyMissing = false)
+                                refreshSessionIndicatorOnly()
                             }
 
                             override fun onReceivedError(
@@ -347,7 +368,122 @@ fun InstagramAuthScreen(
                 },
             )
         }
+
+        Surface(
+            tonalElevation = 8.dp,
+            shadowElevation = 10.dp,
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (hasDetectedSession) {
+                            Icons.Rounded.CheckCircle
+                        } else {
+                            Icons.Rounded.ContentCopy
+                        },
+                        contentDescription = null,
+                        tint = if (hasDetectedSession) {
+                            EmeraldConnected
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = if (hasDetectedSession) {
+                            "نشست اینستاگرام آماده است! هر زمان دو مرحله‌ای را تمام کردید «تأیید» را بزنید تا سشن آیدی کپی و وارد برنامه شوید."
+                        } else {
+                            "پس از ورود کامل و تأیید دو مرحله‌ای، دکمه «تأیید» زیر را بزنید تا سشن آیدی در کلیپ‌بورد ذخیره شود."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasDetectedSession) {
+                            EmeraldConnected
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+
+                Button(
+                    onClick = { confirmAndFinishLogin() },
+                    enabled = !isVerifying,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (hasDetectedSession) EmeraldConnected else CoralPrimary,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .testTag("verify_login_button"),
+                ) {
+                    if (isVerifying) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "در حال تأیید حساب و کپی سشن آیدی…",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "تأیید و ذخیره سشن آیدی",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
     }
+}
+
+private fun readMergedInstagramCookies(): Map<String, String> {
+    val cm = CookieManager.getInstance()
+    val urls = listOf(
+        "https://www.instagram.com",
+        "https://www.instagram.com/accounts/login/",
+        "https://instagram.com",
+        "https://i.instagram.com",
+        "https://m.instagram.com",
+    )
+    val merged = linkedMapOf<String, String>()
+    for (url in urls) {
+        val raw = cm.getCookie(url).orEmpty()
+        if (raw.isBlank()) continue
+        raw.split(";").forEach { part ->
+            val trimmed = part.trim()
+            val idx = trimmed.indexOf('=')
+            if (idx > 0) {
+                val key = trimmed.substring(0, idx).trim()
+                val value = trimmed.substring(idx + 1).trim()
+                if (key.isNotEmpty() && value.isNotEmpty() && !merged.containsKey(key)) {
+                    merged[key] = value
+                }
+            }
+        }
+    }
+    return merged
 }
 
 private fun isAllowedInstagramAuthUri(uri: Uri): Boolean {
