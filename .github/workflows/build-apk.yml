@@ -1,12 +1,16 @@
-name: Build Android APK
+name: Build & Release Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - "**"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  build-apk:
+  build-and-release:
     runs-on: ubuntu-latest
 
     steps:
@@ -34,11 +38,25 @@ jobs:
           gradle-version: '9.3.1'
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Rename APK for Release
+        run: |
+          mkdir -p release-apk
+          cp app/build/outputs/apk/debug/app-debug.apk "release-apk/InstaComment-v1.0.${{ github.run_number }}.apk"
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: InstaComment-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: release-apk/InstaComment-v1.0.${{ github.run_number }}.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v1.0.${{ github.run_number }}"
+          name: "اینستاکامینت v1.0.${{ github.run_number }}"
+          body: "نسخه اندروید اپلیکیشن اینستاکامینت (فایل APK آماده نصب روی گوشی)"
+          files: release-apk/InstaComment-v1.0.${{ github.run_number }}.apk
+          generate_release_notes: false
