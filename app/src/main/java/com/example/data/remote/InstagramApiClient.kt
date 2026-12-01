@@ -45,7 +45,7 @@ data class WebViewUserHint(
 
 class InstagramApiClient(appContext: Context? = null) {
 
-    private val webViewBridge: WebViewInstagramBridge? =
+    internal val webViewBridge: WebViewInstagramBridge? =
         appContext?.let { WebViewInstagramBridge.getInstance(it) }
 
     private val sessionClaims = ConcurrentHashMap<String, String>()

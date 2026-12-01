@@ -20,8 +20,10 @@ import com.example.domain.model.PairedDmPartner
 import com.example.domain.model.QueueItemStatus
 import com.example.domain.model.TelegramConfig
 import com.example.util.AppLogger
+import com.example.util.AppNotifier
 import com.example.util.InstagramUrlParser
 import com.example.util.RssFeedExporter
+import com.example.worker.DmQueueMonitorScheduler
 import com.example.worker.HashtagMonitorScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -50,6 +53,8 @@ data class DmQueueUiState(
     val isScanningInbox: Boolean = false,
     val isQueueRunning: Boolean = false,
     val activeQueueStatusText: String = "",
+    val latestInboxMessageText: String = "",
+    val backgroundAutoMonitorActive: Boolean = true,
     val error: String? = null,
     val statusBanner: String? = null,
 )
@@ -59,6 +64,7 @@ data class HashtagMonitorUiState(
     val isSearchingTag: Boolean = false,
     val isRefreshingAll: Boolean = false,
     val previewTag: String = "",
+    val previewTotalMediaCount: Long = 0L,
     val previewPosts: List<HashtagPost> = emptyList(),
     val selectedRssTag: String? = null,
     val rssXmlPreview: String = "",
@@ -110,11 +116,20 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     val events: SharedFlow<AutomationUiEvent> = _events.asSharedFlow()
 
     private var queueProcessorJob: Job? = null
+    private var dmAutoPollingJob: Job? = null
 
     init {
         viewModelScope.launch {
             automationRepo.resetStuckRunningQueueItems()
             val cfg = automationRepo.getTelegramConfig()
+            val savedMode = automationRepo.getQueueExtractionType()
+            val savedLatestDm = automationRepo.latestDmMessageFlow.first()
+            _dmUiState.update {
+                it.copy(
+                    selectedExtractionType = savedMode,
+                    latestInboxMessageText = savedLatestDm,
+                )
+            }
             _hashtagUiState.update {
                 it.copy(
                     botTokenInput = cfg.botToken,
@@ -125,6 +140,32 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             val activeTags = automationRepo.getActiveMonitoredHashtags()
             if (activeTags.isNotEmpty()) {
                 HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+            }
+            val partners = automationRepo.getAllDmPartners()
+            if (partners.isNotEmpty() || automationRepo.getNextPendingQueueItem() != null) {
+                DmQueueMonitorScheduler.schedulePeriodic(getApplication())
+            }
+            ensureInAppDmPollingRunning()
+        }
+    }
+
+    private fun ensureInAppDmPollingRunning() {
+        if (dmAutoPollingJob?.isActive == true) return
+        dmAutoPollingJob = viewModelScope.launch {
+            while (isActive) {
+                delay(25_000L)
+                val partners = automationRepo.getAllDmPartners()
+                val account = requireActiveAccount()
+                if (partners.isNotEmpty() &&
+                    account != null &&
+                    !_dmUiState.value.isScanningInbox &&
+                    !_dmUiState.value.isQueueRunning &&
+                    !_dmUiState.value.isPairing
+                ) {
+                    runCatching {
+                        performDmInboxScan(account = account, autoStartQueue = true, silent = true)
+                    }
+                }
             }
         }
     }
@@ -145,6 +186,26 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateQueueExtractionType(type: ExtractionType) {
         _dmUiState.update { it.copy(selectedExtractionType = type) }
+        viewModelScope.launch {
+            automationRepo.saveQueueExtractionType(type)
+        }
+    }
+
+    private suspend fun sendApprovalConfirmationDm(
+        partner: PairedDmPartner,
+        account: InstagramAccount,
+    ): Pair<Boolean, String> {
+        val approvalMsg = "✅ صفحه شما (@${partner.username}) تأیید شد. از این پس هر پستی که در دایرکت ارسال کنید به صورت خودکار استخراج و اعلان آن ارسال می‌شود."
+        val res = runCatching {
+            extendedApi.sendDirectMessageToUser(
+                targetUserId = partner.userId,
+                messageText = approvalMsg,
+                account = account,
+                targetUsername = partner.username,
+                existingThreadHint = partner.threadId,
+            )
+        }.getOrNull()
+        return (res?.sent == true) to (res?.threadId.orEmpty().ifBlank { partner.threadId })
     }
 
     fun pairUsernamesFromInput() {
@@ -174,7 +235,12 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     val profile = extendedApi.fetchUserProfile(token, account)
                     val code = "IC-${Random.nextInt(100000, 999999)}"
                     val dmText = "کد اتصال هوشمند اینستاکامینت: $code\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
-                    val sendRes = extendedApi.sendDirectMessageToUser(profile.userId, dmText, account)
+                    val sendRes = extendedApi.sendDirectMessageToUser(
+                        targetUserId = profile.userId,
+                        messageText = dmText,
+                        account = account,
+                        targetUsername = profile.username,
+                    )
                     if (sendRes.sent) dmSentCount++
 
                     automationRepo.upsertDmPartner(
@@ -202,6 +268,11 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 if (idx < tokens.lastIndex) delay(1200L)
             }
 
+            if (addedCount > 0) {
+                DmQueueMonitorScheduler.schedulePeriodic(getApplication())
+                ensureInAppDmPollingRunning()
+            }
+
             val banner = when {
                 addedCount > 0 && dmSentCount == addedCount ->
                     "$addedCount حساب ثبت شد و کد تأیید به دایرکت آن‌ها ارسال گردید."
@@ -222,8 +293,26 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
     fun confirmPartnerVerified(partner: PairedDmPartner) {
         viewModelScope.launch {
-            automationRepo.upsertDmPartner(partner.copy(isVerified = true))
-            _events.emit(AutomationUiEvent.ShowMessage("جفت‌سازی @${partner.username} تأیید شد"))
+            val verifiedPartner = partner.copy(isVerified = true)
+            automationRepo.upsertDmPartner(verifiedPartner)
+            DmQueueMonitorScheduler.schedulePeriodic(getApplication())
+            ensureInAppDmPollingRunning()
+
+            val account = requireActiveAccount()
+            var dmNote = ""
+            if (account != null) {
+                val (sent, tid) = sendApprovalConfirmationDm(verifiedPartner, account)
+                if (tid.isNotBlank() && tid != verifiedPartner.threadId) {
+                    automationRepo.upsertDmPartner(verifiedPartner.copy(threadId = tid))
+                }
+                dmNote = if (sent) {
+                    " و پیام «صفحه شما تأیید شد» به دایرکت ارسال گردید"
+                } else {
+                    " (پیام تأیید در دایرکت با خطا مواجه شد)"
+                }
+            }
+            _events.emit(AutomationUiEvent.ShowMessage("اتصال @${partner.username} تأیید شد$dmNote"))
+            scanDmInboxAndEnqueue(autoStartQueue = true)
         }
     }
 
@@ -237,7 +326,13 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             _dmUiState.update { it.copy(isPairing = true, error = null) }
             try {
                 val dmText = "کد اتصال هوشمند اینستاکامینت: ${partner.pairingCode}\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
-                val sendRes = extendedApi.sendDirectMessageToUser(partner.userId, dmText, account)
+                val sendRes = extendedApi.sendDirectMessageToUser(
+                    targetUserId = partner.userId,
+                    messageText = dmText,
+                    account = account,
+                    targetUsername = partner.username,
+                    existingThreadHint = partner.threadId,
+                )
                 automationRepo.upsertDmPartner(
                     partner.copy(
                         dmSent = partner.dmSent || sendRes.sent,
@@ -277,102 +372,149 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
                 return@launch
             }
+            performDmInboxScan(account = account, autoStartQueue = autoStartQueue, silent = false)
+        }
+    }
+
+    private suspend fun performDmInboxScan(
+        account: InstagramAccount,
+        autoStartQueue: Boolean,
+        silent: Boolean,
+    ) {
+        if (!silent) {
             _dmUiState.update { it.copy(isScanningInbox = true, error = null) }
-            try {
-                val partners = automationRepo.getAllDmPartners()
-                if (partners.isEmpty()) {
+        }
+        try {
+            val partners = automationRepo.getAllDmPartners()
+            if (partners.isEmpty()) {
+                if (!silent) {
                     _dmUiState.update {
                         it.copy(isScanningInbox = false, error = "ابتدا حداقل یک پیج در لیست ارسال‌کنندگان اضافه کنید.")
                     }
-                    return@launch
                 }
+                return
+            }
 
-                val inbox = extendedApi.scanDmInbox(account)
-                var verifiedNow = 0
-                val updatedPartners = partners.map { partner ->
-                    var nextPartner = partner
-                    val partnerUsernameLower = partner.username.lowercase()
-                    val matchingThreadId = inbox.threadUsersByThreadId.entries
-                        .firstOrNull { (_, userIds) -> partner.userId in userIds }
+            val inbox = extendedApi.scanDmInbox(account, partners)
+            if (inbox.latestOverallMessage.isNotBlank()) {
+                automationRepo.saveLatestDmMessage(inbox.latestOverallMessage)
+            }
+
+            var verifiedNow = 0
+            val updatedPartners = partners.map { partner ->
+                var nextPartner = partner
+                val partnerUsernameLower = partner.username.lowercase()
+                val matchingThreadId = inbox.threadUsersByThreadId.entries
+                    .firstOrNull { (_, userIds) -> partner.userId in userIds }
+                    ?.key
+                    ?: inbox.threadUsernamesByThreadId.entries
+                        .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
                         ?.key
-                        ?: inbox.threadUsernamesByThreadId.entries
-                            .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
-                            ?.key
-                        ?: partner.threadId
+                    ?: partner.threadId
 
-                    if (matchingThreadId.isNotBlank() && nextPartner.threadId != matchingThreadId) {
-                        nextPartner = nextPartner.copy(threadId = matchingThreadId)
-                    }
-                    if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
-                        val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
-                        val codeDigits = partner.pairingCode.substringAfter("IC-", "")
-                        val codeMatched = msgs.any { msg ->
-                            msg.contains(partner.pairingCode, ignoreCase = true) ||
-                                (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
-                        }
-                        if (codeMatched) {
-                            nextPartner = nextPartner.copy(isVerified = true)
-                            verifiedNow++
-                        }
-                    }
-                    if (nextPartner != partner) {
-                        automationRepo.upsertDmPartner(nextPartner)
-                    }
-                    nextPartner
+                if (matchingThreadId.isNotBlank() && nextPartner.threadId != matchingThreadId) {
+                    nextPartner = nextPartner.copy(threadId = matchingThreadId)
+                }
+                val latestThreadPair = inbox.threadLatestMessageByThreadId[matchingThreadId]
+                if (latestThreadPair != null && latestThreadPair.first.isNotBlank()) {
+                    nextPartner = nextPartner.copy(
+                        lastMessageText = latestThreadPair.first,
+                        lastMessageAtMillis = latestThreadPair.second.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    )
                 }
 
-                val verifiedById = updatedPartners.filter { it.isVerified }.associateBy { it.userId }
-                val verifiedByUsername = updatedPartners.filter { it.isVerified }
-                    .associateBy { it.username.lowercase() }
-
-                val extractionType = _dmUiState.value.selectedExtractionType
-                var enqueued = 0
-                inbox.sharedPosts.forEach { msg ->
-                    val matchedPartner = verifiedById[msg.senderUserId]
-                        ?: verifiedByUsername[msg.senderUsername.lowercase()]
-                        ?: updatedPartners.firstOrNull {
-                            it.isVerified && it.threadId.isNotBlank() && it.threadId == msg.threadId &&
-                                msg.senderUserId != account.userId
-                        }
-                    if (matchedPartner != null) {
-                        val inserted = automationRepo.enqueuePostIgnoreDuplicate(
-                            ExtractionQueueItem(
-                                queueId = UUID.randomUUID().toString(),
-                                postUrl = msg.parsedUrl.canonicalPostUrl,
-                                postType = msg.parsedUrl.postType,
-                                shortcode = msg.parsedUrl.shortcode,
-                                sourceUsername = matchedPartner.username,
-                                dmItemId = msg.dmItemId,
-                                extractionType = extractionType,
-                                status = QueueItemStatus.PENDING,
-                                resultBatchId = null,
-                                errorMessage = null,
-                                createdAtMillis = System.currentTimeMillis(),
-                                completedAtMillis = null,
-                            ),
+                if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
+                    val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
+                    val codeDigits = partner.pairingCode.substringAfter("IC-", "")
+                    val codeMatched = msgs.any { msg ->
+                        msg.contains(partner.pairingCode, ignoreCase = true) ||
+                            (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
+                    }
+                    if (codeMatched) {
+                        nextPartner = nextPartner.copy(isVerified = true)
+                        verifiedNow++
+                        sendApprovalConfirmationDm(nextPartner, account)
+                        AppNotifier.notifyPartnerAutoVerified(
+                            context = getApplication(),
+                            username = nextPartner.username,
+                            lastMessage = nextPartner.lastMessageText,
                         )
-                        if (inserted) enqueued++
                     }
                 }
+                if (nextPartner != partner) {
+                    automationRepo.upsertDmPartner(nextPartner)
+                }
+                nextPartner
+            }
 
-                val banner = buildString {
-                    append("بررسی دایرکت انجام شد: $enqueued پست جدید به صف اضافه شد")
-                    if (verifiedNow > 0) append(" • $verifiedNow حساب با کد تأیید فعال شد")
-                    if (enqueued == 0 && verifiedNow == 0) {
-                        val unverifiedCount = updatedPartners.count { !it.isVerified }
-                        if (unverifiedCount > 0) {
-                            append(" • اگر کد را در پیوی فرستاده‌اید، دکمه «تأیید اتصال» روی کارت پیج را بزنید.")
-                        }
+            val verifiedById = updatedPartners.filter { it.isVerified && it.userId.isNotBlank() }.associateBy { it.userId }
+            val verifiedByUsername = updatedPartners.filter { it.isVerified }
+                .associateBy { it.username.lowercase() }
+            val verifiedByThread = updatedPartners.filter { it.isVerified && it.threadId.isNotBlank() }
+                .associateBy { it.threadId }
+
+            val extractionType = _dmUiState.value.selectedExtractionType
+            var enqueued = 0
+            inbox.sharedPosts.forEach { msg ->
+                val matchedPartner = verifiedById[msg.senderUserId]
+                    ?: verifiedByUsername[msg.senderUsername.lowercase()]
+                    ?: verifiedByThread[msg.threadId]?.takeIf { msg.senderUserId != account.userId }
+                if (matchedPartner != null) {
+                    val inserted = automationRepo.enqueuePostIgnoreDuplicate(
+                        ExtractionQueueItem(
+                            queueId = UUID.randomUUID().toString(),
+                            postUrl = msg.parsedUrl.canonicalPostUrl,
+                            postType = msg.parsedUrl.postType,
+                            shortcode = msg.parsedUrl.shortcode,
+                            sourceUsername = matchedPartner.username,
+                            dmItemId = msg.dmItemId,
+                            extractionType = extractionType,
+                            status = QueueItemStatus.PENDING,
+                            resultBatchId = null,
+                            errorMessage = null,
+                            createdAtMillis = System.currentTimeMillis(),
+                            completedAtMillis = null,
+                        ),
+                    )
+                    if (inserted) {
+                        enqueued++
+                        AppNotifier.notifyDmPostEnqueued(
+                            context = getApplication(),
+                            username = matchedPartner.username,
+                            shortcode = msg.parsedUrl.shortcode,
+                        )
                     }
                 }
-                _dmUiState.update { it.copy(isScanningInbox = false, statusBanner = banner) }
-                if (autoStartQueue && enqueued > 0) {
-                    startQueueProcessing()
+            }
+
+            val latestOverallDisplay = inbox.latestOverallMessage
+                .ifBlank { updatedPartners.firstOrNull { it.lastMessageText.isNotBlank() }?.lastMessageText.orEmpty() }
+
+            val banner = buildString {
+                append("بررسی دایرکت انجام شد: $enqueued پست جدید به صف اضافه شد")
+                if (verifiedNow > 0) append(" • $verifiedNow حساب با کد تأیید فعال شد و پیام تأیید ارسال گردید")
+                if (enqueued == 0 && verifiedNow == 0) {
+                    val unverifiedCount = updatedPartners.count { !it.isVerified }
+                    if (unverifiedCount > 0) {
+                        append(" • اگر کد را در پیوی فرستاده‌اید، دکمه «تأیید اتصال» روی کارت پیج را بزنید.")
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.error("DMQueue", "خطا در اسکن صندوق دایرکت", e.message.orEmpty())
+            }
+            _dmUiState.update { state ->
+                state.copy(
+                    isScanningInbox = false,
+                    latestInboxMessageText = latestOverallDisplay.ifBlank { state.latestInboxMessageText },
+                    statusBanner = if (!silent || enqueued > 0 || verifiedNow > 0) banner else state.statusBanner,
+                )
+            }
+            if (autoStartQueue && (enqueued > 0 || (!silent && automationRepo.getNextPendingQueueItem() != null))) {
+                startQueueProcessing()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.error("DMQueue", "خطا در اسکن صندوق دایرکت", e.message.orEmpty())
+            if (!silent) {
                 _dmUiState.update {
                     it.copy(
                         isScanningInbox = false,
@@ -477,6 +619,13 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                                 completedAtMillis = System.currentTimeMillis(),
                             ),
                         )
+                        AppNotifier.notifyQueueItemCompleted(
+                            context = getApplication(),
+                            username = next.sourceUsername,
+                            shortcode = next.shortcode,
+                            batchId = batch.batchId,
+                            totalRecords = batch.items.size,
+                        )
                     } catch (e: CancellationException) {
                         automationRepo.updateQueueItem(next.copy(status = QueueItemStatus.PENDING))
                         throw e
@@ -572,16 +721,31 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
             _hashtagUiState.update {
-                it.copy(isSearchingTag = true, error = null, previewPosts = emptyList(), statusMessage = null)
+                it.copy(
+                    isSearchingTag = true,
+                    error = null,
+                    previewPosts = emptyList(),
+                    previewTotalMediaCount = 0L,
+                    statusMessage = null,
+                )
             }
             try {
-                val posts = extendedApi.fetchHashtagPosts(cleanTag, account)
+                val res = extendedApi.searchHashtagDetails(cleanTag, account)
+                val totalStr = String.format("%,d", res.totalMediaCount)
                 _hashtagUiState.update {
                     it.copy(
                         isSearchingTag = false,
                         previewTag = cleanTag,
-                        previewPosts = posts,
-                        statusMessage = if (posts.isEmpty()) "پستی برای #$cleanTag یافت نشد" else "${posts.size} پست برای #$cleanTag پیدا شد. برای ساخت RSS و پایش ۲ ساعته دکمه تأیید را بزنید.",
+                        previewTotalMediaCount = res.totalMediaCount,
+                        previewPosts = res.posts,
+                        statusMessage = when {
+                            res.totalMediaCount > 0L && res.posts.isNotEmpty() ->
+                                "کل پست‌های #$cleanTag: $totalStr پست • ${res.posts.size} پست نمونه استخراج شد."
+                            res.totalMediaCount > 0L ->
+                                "هشتگ #$cleanTag پیدا شد (کل پست‌های ثبت‌شده: $totalStr پست). برای دریافت خودکار پست‌های جدید، RSS و مانیتورینگ ۲ ساعته را فعال کنید."
+                            else ->
+                                "پستی برای #$cleanTag یافت نشد"
+                        },
                     )
                 }
             } catch (e: CancellationException) {
@@ -604,6 +768,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         }
         if (tag.isBlank()) return
         val posts = _hashtagUiState.value.previewPosts
+        val totalMediaCount = _hashtagUiState.value.previewTotalMediaCount
 
         viewModelScope.launch {
             val now = System.currentTimeMillis()
@@ -616,6 +781,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     lastCheckedMillis = now,
                     totalPostsFound = stored.size,
                     createdAtMillis = now,
+                    hashtagMediaCount = totalMediaCount,
                 ),
             )
             HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
@@ -624,6 +790,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     searchInput = "",
                     previewTag = "",
+                    previewTotalMediaCount = 0L,
                     previewPosts = emptyList(),
                     selectedRssTag = tag,
                     rssXmlPreview = xml,
@@ -694,14 +861,15 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
             try {
                 for ((idx, tag) in activeTags.withIndex()) {
-                    val fetched = extendedApi.fetchHashtagPosts(tag.tagName, account)
-                    val newly = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, fetched)
+                    val searchRes = extendedApi.searchHashtagDetails(tag.tagName, account)
+                    val newly = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, searchRes.posts)
                     newPostsTotal += newly.size
                     val allStored = automationRepo.getPostsForHashtag(tag.tagName)
                     automationRepo.upsertMonitoredHashtag(
                         tag.copy(
                             lastCheckedMillis = System.currentTimeMillis(),
                             totalPostsFound = allStored.size,
+                            hashtagMediaCount = maxOf(tag.hashtagMediaCount, searchRes.totalMediaCount),
                         ),
                     )
                     if (tgConfig.isEnabled && tgConfig.isConfigured && newly.isNotEmpty()) {

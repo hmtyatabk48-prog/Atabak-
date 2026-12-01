@@ -18,24 +18,37 @@ object InstagramUrlParser {
         "instagram.com",
         "www.instagram.com",
         "m.instagram.com",
+        "l.instagram.com",
         "instagr.am",
         "www.instagr.am",
     )
 
     private val POST_PATH_REGEX =
-        Regex("^/(?:[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/comments|/c/(\\d+)(?:/r/(\\d+))?)?/?$")
+        Regex("^/(?:share/|reels/audio/|[A-Za-z0-9._]+/)?(p|reel|reels|tv)/([A-Za-z0-9_-]{5,32})(?:/comments|/c/(\\d+)(?:/r/(\\d+))?)?/?$")
 
     private val COMMENT_ID_REGEX = Regex("^\\d{10,25}$")
     private val NUMERIC_USER_ID_REGEX = Regex("^\\d{3,20}$")
     private val USERNAME_REGEX = Regex("^[A-Za-z0-9._]{1,30}$")
     private val RESERVED_PATH_SEGMENTS = setOf(
-        "p", "reel", "reels", "tv", "stories", "explore", "accounts", "direct", "about", "developer",
+        "p", "reel", "reels", "tv", "share", "stories", "explore", "accounts", "direct", "about", "developer",
     )
     private val INLINE_POST_URL_REGEX =
-        Regex("https?://(?:www\\.|m\\.)?(?:instagram\\.com|instagr\\.am)/(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?")
+        Regex("https?://(?:www\\.|m\\.|l\\.)?(?:instagram\\.com|instagr\\.am)/(?:share/|\\?u=[^\\s]+|(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?[^\\s]*)")
 
     private fun stripBidiAndSpaces(raw: String): String {
         return raw.replace(Regex("[\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "").trim()
+    }
+
+    private fun unwrapRedirectUri(uri: URI): URI {
+        val host = uri.host?.lowercase().orEmpty()
+        if (host != "l.instagram.com") return uri
+        val query = uri.rawQuery ?: return uri
+        val uParam = query.split("&")
+            .firstOrNull { it.startsWith("u=") }
+            ?.substringAfter("u=")
+            ?: return uri
+        val decoded = runCatching { java.net.URLDecoder.decode(uParam, "UTF-8") }.getOrNull() ?: return uri
+        return runCatching { URI(decoded) }.getOrNull() ?: uri
     }
 
     fun parsePostOrCommentUrl(rawInput: String): ParsedInstagramUrl? {
@@ -49,23 +62,26 @@ object InstagramUrlParser {
             trimmed.startsWith("instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("m.instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("l.instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("instagr.am", ignoreCase = true) ||
                 trimmed.startsWith("www.instagr.am", ignoreCase = true) ->
                 "https://$trimmed"
+            trimmed.startsWith("/") -> "https://www.instagram.com$trimmed"
             else -> return null
         }
 
-        val uri = try {
+        val initialUri = try {
             URI(normalized)
         } catch (_: Exception) {
             return null
         }
+        val uri = unwrapRedirectUri(initialUri)
 
         val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme != "https") return null
+        if (scheme != "https" && scheme != "http") return null
 
         val host = uri.host?.lowercase() ?: return null
-        if (host !in ALLOWED_HOSTS) return null
+        if (host !in ALLOWED_HOSTS || host == "l.instagram.com") return null
 
         val path = uri.path ?: return null
         val match = POST_PATH_REGEX.matchEntire(path) ?: return null
@@ -138,7 +154,7 @@ object InstagramUrlParser {
     fun extractPostUrlsFromText(text: String): List<ParsedInstagramUrl> {
         if (text.isBlank()) return emptyList()
         return INLINE_POST_URL_REGEX.findAll(text)
-            .mapNotNull { parsePostOrCommentUrl(it.value) }
+            .mapNotNull { parsePostOrCommentUrl(it.value.trimEnd(',', '.', ')', ']')) }
             .distinctBy { it.shortcode }
             .toList()
     }
@@ -157,6 +173,21 @@ object InstagramUrlParser {
             id = id.multiply(base).add(BigInteger.valueOf(idx.toLong()))
         }
         return if (id > BigInteger.ZERO) id else null
+    }
+
+    fun mediaIdToShortcode(rawMediaId: String): String? {
+        val numericPart = rawMediaId.trim().substringBefore("_")
+        if (numericPart.isBlank() || !numericPart.all(Char::isDigit)) return null
+        var value = runCatching { BigInteger(numericPart) }.getOrNull() ?: return null
+        if (value <= BigInteger.ZERO) return null
+        val base = BigInteger.valueOf(64L)
+        val sb = StringBuilder()
+        while (value > BigInteger.ZERO) {
+            val divRem = value.divideAndRemainder(base)
+            sb.append(IG_ALPHABET[divRem[1].toInt()])
+            value = divRem[0]
+        }
+        return sb.reverse().toString().takeIf { it.length >= 5 }
     }
 
     fun buildCommentUrl(postType: String, shortcode: String, commentId: String): String {

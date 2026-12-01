@@ -86,13 +86,14 @@ class HashtagMonitorWorker(
 
         for ((idx, tag) in activeTags.withIndex()) {
             try {
-                val fetched = extendedApi.fetchHashtagPosts(tag.tagName, account)
-                val newlyDiscovered = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, fetched)
+                val searchRes = extendedApi.searchHashtagDetails(tag.tagName, account)
+                val newlyDiscovered = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, searchRes.posts)
                 val allStored = automationRepo.getPostsForHashtag(tag.tagName)
                 automationRepo.upsertMonitoredHashtag(
                     tag.copy(
                         lastCheckedMillis = System.currentTimeMillis(),
                         totalPostsFound = allStored.size,
+                        hashtagMediaCount = maxOf(tag.hashtagMediaCount, searchRes.totalMediaCount),
                     ),
                 )
 

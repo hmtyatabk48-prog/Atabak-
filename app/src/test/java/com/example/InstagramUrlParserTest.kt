@@ -116,4 +116,26 @@ class InstagramUrlParserTest {
         assertEquals("DdURPsZsMYj", found[0].shortcode)
         assertEquals("C8xYzAb1234", found[1].shortcode)
     }
+
+    @Test
+    fun parseShareAndRedirectUrls_extractsShortcode() {
+        val shareReel = InstagramUrlParser.parsePostOrCommentUrl("https://www.instagram.com/share/reel/C8xYzAb1234/")
+        assertNotNull(shareReel)
+        assertEquals("reel", shareReel?.postType)
+        assertEquals("C8xYzAb1234", shareReel?.shortcode)
+
+        val lRedirect = InstagramUrlParser.parsePostOrCommentUrl(
+            "https://l.instagram.com/?u=https%3A%2F%2Fwww.instagram.com%2Fp%2FDdURPsZsMYj%2F%3Figsh%3D123",
+        )
+        assertNotNull(lRedirect)
+        assertEquals("p", lRedirect?.postType)
+        assertEquals("DdURPsZsMYj", lRedirect?.shortcode)
+    }
+
+    @Test
+    fun mediaIdToShortcode_roundTripsWithShortcodeToMediaId() {
+        val shortcode = "DdURPsZsMYj"
+        val mediaId = InstagramUrlParser.shortcodeToMediaId(shortcode)?.toString().orEmpty()
+        assertEquals(shortcode, InstagramUrlParser.mediaIdToShortcode("${mediaId}_12345678"))
+    }
 }

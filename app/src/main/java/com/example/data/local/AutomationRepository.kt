@@ -30,6 +30,8 @@ class AutomationRepository(
         val ENC_TELEGRAM_TOKEN = stringPreferencesKey("tg_enc_bot_token")
         val TELEGRAM_ADMIN_CHAT_ID = stringPreferencesKey("tg_admin_chat_id")
         val TELEGRAM_ENABLED = booleanPreferencesKey("tg_enabled")
+        val QUEUE_EXTRACTION_TYPE = stringPreferencesKey("dm_queue_extraction_type")
+        val LATEST_DM_MESSAGE = stringPreferencesKey("dm_latest_inbox_message")
     }
 
     val telegramConfigFlow: Flow<TelegramConfig> = context.botPrefsDataStore.data.map { prefs ->
@@ -41,6 +43,31 @@ class AutomationRepository(
             adminChatId = chatId,
             isEnabled = enabled,
         )
+    }
+
+    val queueExtractionTypeFlow: Flow<ExtractionType> = context.botPrefsDataStore.data.map { prefs ->
+        val name = prefs[Keys.QUEUE_EXTRACTION_TYPE].orEmpty()
+        runCatching { ExtractionType.valueOf(name) }.getOrDefault(ExtractionType.COMMENTS_ONLY)
+    }
+
+    val latestDmMessageFlow: Flow<String> = context.botPrefsDataStore.data.map { prefs ->
+        prefs[Keys.LATEST_DM_MESSAGE].orEmpty()
+    }
+
+    suspend fun getQueueExtractionType(): ExtractionType = queueExtractionTypeFlow.first()
+
+    suspend fun saveQueueExtractionType(type: ExtractionType) {
+        context.botPrefsDataStore.edit { prefs ->
+            prefs[Keys.QUEUE_EXTRACTION_TYPE] = type.name
+        }
+    }
+
+    suspend fun saveLatestDmMessage(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isBlank()) return
+        context.botPrefsDataStore.edit { prefs ->
+            prefs[Keys.LATEST_DM_MESSAGE] = trimmed.take(220)
+        }
     }
 
     suspend fun getTelegramConfig(): TelegramConfig = telegramConfigFlow.first()
@@ -162,6 +189,8 @@ class AutomationRepository(
         threadId = threadId,
         lastSeenItemId = lastSeenItemId,
         createdAtMillis = createdAtMillis,
+        lastMessageText = lastMessageText,
+        lastMessageAtMillis = lastMessageAtMillis,
     )
 
     private fun PairedDmPartner.toEntity() = PairedDmPartnerEntity(
@@ -175,6 +204,8 @@ class AutomationRepository(
         threadId = threadId,
         lastSeenItemId = lastSeenItemId,
         createdAtMillis = createdAtMillis,
+        lastMessageText = lastMessageText,
+        lastMessageAtMillis = lastMessageAtMillis,
     )
 
     private fun ExtractionQueueEntity.toDomain() = ExtractionQueueItem(
@@ -215,6 +246,7 @@ class AutomationRepository(
         lastCheckedMillis = lastCheckedMillis,
         totalPostsFound = totalPostsFound,
         createdAtMillis = createdAtMillis,
+        hashtagMediaCount = hashtagMediaCount,
     )
 
     private fun MonitoredHashtag.toEntity() = MonitoredHashtagEntity(
@@ -223,6 +255,7 @@ class AutomationRepository(
         lastCheckedMillis = lastCheckedMillis,
         totalPostsFound = totalPostsFound,
         createdAtMillis = createdAtMillis,
+        hashtagMediaCount = hashtagMediaCount,
     )
 
     private fun HashtagPostEntity.toDomain() = HashtagPost(

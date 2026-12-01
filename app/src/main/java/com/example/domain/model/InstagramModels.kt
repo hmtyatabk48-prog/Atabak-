@@ -207,6 +207,8 @@ data class PairedDmPartner(
     val threadId: String,
     val lastSeenItemId: String,
     val createdAtMillis: Long,
+    val lastMessageText: String = "",
+    val lastMessageAtMillis: Long = 0L,
 )
 
 data class ExtractionQueueItem(
@@ -230,6 +232,7 @@ data class MonitoredHashtag(
     val lastCheckedMillis: Long,
     val totalPostsFound: Int,
     val createdAtMillis: Long,
+    val hashtagMediaCount: Long = 0L,
 )
 
 data class HashtagPost(

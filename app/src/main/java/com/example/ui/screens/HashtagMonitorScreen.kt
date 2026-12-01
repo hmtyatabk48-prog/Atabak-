@@ -329,38 +329,76 @@ fun HashtagMonitorScreen(
 
                             // Confirmation Banner once hashtag preview is found
                             AnimatedVisibility(visible = state.previewTag.isNotBlank()) {
-                                Surface(
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text(
-                                            text = "#${state.previewTag} • ${state.previewPosts.size} پست پیدا شد",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Button(
-                                            onClick = onConfirmMonitorTag,
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = EmeraldConnected,
-                                                contentColor = Color.White,
-                                            ),
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("confirm_hashtag_rss_button"),
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.RssFeed,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
+                                            val totalCountText = if (state.previewTotalMediaCount > 0L) {
+                                                "${String.format("%,d", state.previewTotalMediaCount)} پست کل در اینستاگرام"
+                                            } else {
+                                                "آمار کل در حال بروزرسانی"
+                                            }
+                                            Text(
+                                                text = "#${state.previewTag} • $totalCountText",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
                                             )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("تأیید، ساخت RSS Feed و مانیتورینگ هر ۲ ساعت")
+                                            Text(
+                                                text = "${state.previewPosts.size} پست نمونه پیدا شد",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                            )
+                                            Button(
+                                                onClick = onConfirmMonitorTag,
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = EmeraldConnected,
+                                                    contentColor = Color.White,
+                                                ),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("confirm_hashtag_rss_button"),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.RssFeed,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("تأیید، ساخت RSS Feed و مانیتورینگ هر ۲ ساعت")
+                                            }
+                                        }
+                                    }
+
+                                    if (state.previewPosts.isNotEmpty()) {
+                                        Text(
+                                            text = "نمونه پست‌های یافت‌شده برای #${state.previewTag}",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        state.previewPosts.take(6).forEach { post ->
+                                            HashtagPostCard(
+                                                post = post,
+                                                onInspectOwner = onInspectOwner,
+                                                onCopyLink = {
+                                                    clipboard.setText(AnnotatedString(post.postUrl))
+                                                    Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
+                                                },
+                                                onOpenExternal = {
+                                                    if (InstagramUrlParser.isSafeInstagramHttpsUrl(post.postUrl)) {
+                                                        runCatching {
+                                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.postUrl)))
+                                                        }
+                                                    }
+                                                },
+                                            )
                                         }
                                     }
                                 }
@@ -498,8 +536,13 @@ fun HashtagMonitorScreen(
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold,
                                         )
+                                        val countSummary = if (tag.hashtagMediaCount > 0L) {
+                                            "کل: ${String.format("%,d", tag.hashtagMediaCount)} پست • رصدشده: ${tag.totalPostsFound}"
+                                        } else {
+                                            "${tag.totalPostsFound} پست رصدشده"
+                                        }
                                         Text(
-                                            text = "${tag.totalPostsFound} پست • آخرین بررسی: ${PersianDateFormatter.formatJalaliMonthDay(tag.lastCheckedMillis)}",
+                                            text = "$countSummary • آخرین بررسی: ${PersianDateFormatter.formatJalaliMonthDay(tag.lastCheckedMillis)}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )

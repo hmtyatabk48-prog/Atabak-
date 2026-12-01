@@ -11,6 +11,12 @@ data class ParsedProfileDomInfo(
     val isPrivate: Boolean = false,
 )
 
+data class ParsedAboutAccountDomInfo(
+    val dateJoinedLabel: String = "",
+    val formerUsernamesCountLabel: String = "",
+    val accountCountryLabel: String = "",
+)
+
 object InstagramProfileTextParser {
 
     fun normalizeDigits(input: String): String {
@@ -28,12 +34,12 @@ object InstagramProfileTextParser {
         return sb.toString()
     }
 
-    fun parseHumanCount(rawCount: String): Int {
+    fun parseHumanCountLong(rawCount: String): Long {
         val normalized = normalizeDigits(rawCount)
             .trim()
             .replace(",", "")
             .replace(" ", "")
-        if (normalized.isBlank()) return 0
+        if (normalized.isBlank()) return 0L
 
         val lower = normalized.lowercase(Locale.US)
         val multiplier = when {
@@ -47,8 +53,121 @@ object InstagramProfileTextParser {
             .removeSuffix("میلیون")
             .removeSuffix("هزار")
             .trimEnd('k', 'm', 'b')
-        val value = numStr.toDoubleOrNull() ?: return 0
-        return (value * multiplier).toInt().coerceAtLeast(0)
+        val value = numStr.toDoubleOrNull() ?: return 0L
+        return (value * multiplier).toLong().coerceAtLeast(0L)
+    }
+
+    fun parseHumanCount(rawCount: String): Int {
+        return parseHumanCountLong(rawCount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun extractHashtagTotalCount(text: String, tagName: String = ""): Long {
+        if (text.isBlank()) return 0L
+        val normalized = normalizeDigits(text)
+        val countToken = "([\\d.,]+\\s*(?:[KMBkmb]|هزار|میلیون|میلیارد)?)"
+
+        val directMatch = Regex(
+            "$countToken\\s*(?:posts?|پست[‌\\u200C\\s]*ها|پست)",
+            RegexOption.IGNORE_CASE,
+        ).find(normalized)
+            ?: Regex(
+                "(?:posts?|پست[‌\\u200C\\s]*ها|پست)[\\s:]+$countToken",
+                RegexOption.IGNORE_CASE,
+            ).find(normalized)
+
+        val directCount = directMatch?.groupValues?.getOrNull(1)?.let { parseHumanCountLong(it) } ?: 0L
+        if (directCount > 0L) return directCount
+
+        if (tagName.isNotBlank()) {
+            val clean = Regex.escape(tagName.removePrefix("#"))
+            val nearTag = Regex("#?$clean[^\\n]{0,80}?$countToken", RegexOption.IGNORE_CASE)
+                .find(normalized)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.let { parseHumanCountLong(it) } ?: 0L
+            if (nearTag > 0L) return nearTag
+        }
+        return 0L
+    }
+
+    fun extractAboutAccountFromDialogText(dialogText: String): ParsedAboutAccountDomInfo {
+        if (dialogText.isBlank()) return ParsedAboutAccountDomInfo()
+        val normalized = normalizeDigits(dialogText)
+        val lines = normalized.lines().map { it.trim() }.filter { it.isNotBlank() }
+
+        var dateJoined = ""
+        var formerCount = ""
+        var country = ""
+
+        val monthYearRegex = Regex(
+            "(?:January|February|March|April|May|June|July|August|September|October|November|December)\\s+20\\d{2}",
+            RegexOption.IGNORE_CASE,
+        )
+        val persianDateRegex = Regex(
+            "(?:فروردین|اردیبهشت|خرداد|تیر|مرداد|شهریور|مهر|آبان|آذر|دی|بهمن|اسفند)(?:\\s+[0-9]{4})?",
+        )
+
+        for (i in lines.indices) {
+            val line = lines[i]
+            val nextLine = lines.getOrNull(i + 1).orEmpty()
+
+            if (dateJoined.isBlank() &&
+                (line.contains("Date joined", ignoreCase = true) ||
+                    line.contains("تاریخ پیوستن") ||
+                    line.contains("تاریخ عضویت"))
+            ) {
+                val combined = "$line $nextLine"
+                dateJoined = monthYearRegex.find(combined)?.value
+                    ?: persianDateRegex.find(combined)?.value
+                    ?: Regex("\\b20\\d{2}\\b|\\b13[89]\\d\\b|\\b14[01]\\d\\b").find(combined)?.value
+                    ?: nextLine.takeIf { it.isNotBlank() && it.length <= 40 && !it.contains("Former", ignoreCase = true) }.orEmpty()
+            }
+
+            if (formerCount.isBlank() &&
+                (line.contains("Former usernames", ignoreCase = true) ||
+                    line.contains("نام‌های کاربری قبلی") ||
+                    line.contains("نام کاربری قبلی") ||
+                    line.contains("تغییر نام کاربری"))
+            ) {
+                val inlineNum = Regex("(\\d{1,3})").find(line)?.groupValues?.getOrNull(1)
+                    ?: Regex("(\\d{1,3})").find(nextLine)?.groupValues?.getOrNull(1)
+                if (!inlineNum.isNullOrBlank()) {
+                    formerCount = "$inlineNum بار"
+                } else if (nextLine.contains("None", ignoreCase = true) || nextLine.contains("هیچ") || nextLine.contains("ندارد")) {
+                    formerCount = "0 بار"
+                }
+            }
+
+            if (country.isBlank() &&
+                (line.contains("Account based in", ignoreCase = true) ||
+                    line.contains("حساب مستقر در") ||
+                    line.contains("محل سکونت") ||
+                    line.contains("کشور"))
+            ) {
+                val afterColon = line.substringAfter(":", "").trim()
+                val candidate = afterColon.ifBlank { nextLine }
+                if (candidate.isNotBlank() &&
+                    !candidate.contains("Date joined", ignoreCase = true) &&
+                    !candidate.contains("Former usernames", ignoreCase = true) &&
+                    !candidate.contains("Not shared", ignoreCase = true) &&
+                    candidate.length <= 50
+                ) {
+                    country = candidate
+                }
+            }
+        }
+
+        if (dateJoined.isBlank()) {
+            dateJoined = monthYearRegex.find(normalized)?.value
+                ?: persianDateRegex.find(normalized)?.value
+                ?: ""
+        }
+
+        return ParsedAboutAccountDomInfo(
+            dateJoinedLabel = dateJoined,
+            formerUsernamesCountLabel = formerCount,
+            accountCountryLabel = country,
+        )
     }
 
     fun extractFromProfileSnapshot(

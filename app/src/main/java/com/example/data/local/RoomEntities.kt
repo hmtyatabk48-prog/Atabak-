@@ -69,6 +69,8 @@ data class PairedDmPartnerEntity(
     val threadId: String,
     val lastSeenItemId: String,
     val createdAtMillis: Long,
+    val lastMessageText: String = "",
+    val lastMessageAtMillis: Long = 0L,
 )
 
 @Entity(
@@ -99,6 +101,7 @@ data class MonitoredHashtagEntity(
     val lastCheckedMillis: Long,
     val totalPostsFound: Int,
     val createdAtMillis: Long,
+    val hashtagMediaCount: Long = 0L,
 )
 
 @Entity(

@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -46,6 +47,7 @@ import com.example.ui.viewmodel.AutomationViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.UiEvent
 import com.example.util.AppLogger
+import com.example.util.AppNotifier
 import com.example.util.LogLevel
 
 object AppRoutes {
@@ -67,24 +69,54 @@ private sealed interface AccountAuthOverlay {
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingBatchId by mutableStateOf<String?>(null)
+    private var pendingOpenDmQueue by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleIntent(intent)
         setContent {
             InstaCommentTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    InstaCommentRoot()
+                    InstaCommentRoot(
+                        pendingOpenBatchId = pendingBatchId,
+                        pendingOpenDmQueue = pendingOpenDmQueue,
+                        onConsumeNotificationNavigation = {
+                            pendingBatchId = null
+                            pendingOpenDmQueue = false
+                        },
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val batchId = intent?.getStringExtra(AppNotifier.EXTRA_OPEN_BATCH_ID)
+        if (!batchId.isNullOrBlank()) {
+            pendingBatchId = batchId
+        }
+        if (intent?.getBooleanExtra(AppNotifier.EXTRA_OPEN_DM_QUEUE, false) == true) {
+            pendingOpenDmQueue = true
         }
     }
 }
 
 @Composable
 fun InstaCommentRoot(
+    pendingOpenBatchId: String? = null,
+    pendingOpenDmQueue: Boolean = false,
+    onConsumeNotificationNavigation: () -> Unit = {},
     viewModel: MainViewModel = viewModel(),
     automationViewModel: AutomationViewModel = viewModel(),
 ) {
@@ -212,6 +244,20 @@ fun InstaCommentRoot(
                     navController.navigate("${AppRoutes.ROUTE_RESULTS}/${event.batchId}")
                 }
             }
+        }
+    }
+
+    LaunchedEffect(pendingOpenBatchId, pendingOpenDmQueue) {
+        if (!pendingOpenBatchId.isNullOrBlank()) {
+            navController.navigate("${AppRoutes.ROUTE_RESULTS}/$pendingOpenBatchId") {
+                launchSingleTop = true
+            }
+            onConsumeNotificationNavigation()
+        } else if (pendingOpenDmQueue) {
+            navController.navigate(AppRoutes.ROUTE_DM_QUEUE) {
+                launchSingleTop = true
+            }
+            onConsumeNotificationNavigation()
         }
     }
 

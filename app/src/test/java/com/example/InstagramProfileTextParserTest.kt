@@ -52,4 +52,46 @@ class InstagramProfileTextParserTest {
         assertEquals(1500000, InstagramProfileTextParser.parseHumanCount("۱.۵M"))
         assertEquals(4820, InstagramProfileTextParser.parseHumanCount("۴٬۸۲۰"))
     }
+
+    @Test
+    fun extractsHashtagTotalCount_inEnglishAndPersian() {
+        assertEquals(
+            125000L,
+            InstagramProfileTextParser.extractHashtagTotalCount("#mashhadi\n125K posts", "mashhadi"),
+        )
+        assertEquals(
+            48200L,
+            InstagramProfileTextParser.extractHashtagTotalCount("#مشهدی\n۴۸٫۲ هزار پست", "مشهدی"),
+        )
+    }
+
+    @Test
+    fun extractsAboutAccountDetailsFromModalText() {
+        val en = InstagramProfileTextParser.extractAboutAccountFromDialogText(
+            """
+            About this account
+            Date joined
+            September 2019
+            Account based in
+            Iran
+            Former usernames
+            3
+            """.trimIndent(),
+        )
+        assertEquals("September 2019", en.dateJoinedLabel)
+        assertEquals("3 بار", en.formerUsernamesCountLabel)
+        assertEquals("Iran", en.accountCountryLabel)
+
+        val fa = InstagramProfileTextParser.extractAboutAccountFromDialogText(
+            """
+            درباره این حساب
+            تاریخ پیوستن
+            مهر ۱۳۹۹
+            نام‌های کاربری قبلی
+            ۲
+            """.trimIndent(),
+        )
+        assertEquals("مهر 1399", fa.dateJoinedLabel)
+        assertEquals("2 بار", fa.formerUsernamesCountLabel)
+    }
 }
