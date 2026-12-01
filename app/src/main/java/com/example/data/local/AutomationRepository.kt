@@ -191,6 +191,8 @@ class AutomationRepository(
         createdAtMillis = createdAtMillis,
         lastMessageText = lastMessageText,
         lastMessageAtMillis = lastMessageAtMillis,
+        verifiedAtMillis = verifiedAtMillis,
+        baselinePostKeys = baselinePostKeys,
     )
 
     private fun PairedDmPartner.toEntity() = PairedDmPartnerEntity(
@@ -206,6 +208,8 @@ class AutomationRepository(
         createdAtMillis = createdAtMillis,
         lastMessageText = lastMessageText,
         lastMessageAtMillis = lastMessageAtMillis,
+        verifiedAtMillis = verifiedAtMillis,
+        baselinePostKeys = baselinePostKeys,
     )
 
     private fun ExtractionQueueEntity.toDomain() = ExtractionQueueItem(

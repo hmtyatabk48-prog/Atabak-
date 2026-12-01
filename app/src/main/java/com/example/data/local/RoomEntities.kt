@@ -71,6 +71,8 @@ data class PairedDmPartnerEntity(
     val createdAtMillis: Long,
     val lastMessageText: String = "",
     val lastMessageAtMillis: Long = 0L,
+    val verifiedAtMillis: Long = 0L,
+    val baselinePostKeys: String = "",
 )
 
 @Entity(

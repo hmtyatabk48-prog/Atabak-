@@ -97,6 +97,8 @@ data class PostMetadata(
     val likeCount: Int,
     val commentCount: Int,
     val viewOrPlayCount: Int = 0,
+    val isVideo: Boolean = false,
+    val videoUrl: String = "",
 )
 
 data class BioLinkItem(
@@ -209,6 +211,8 @@ data class PairedDmPartner(
     val createdAtMillis: Long,
     val lastMessageText: String = "",
     val lastMessageAtMillis: Long = 0L,
+    val verifiedAtMillis: Long = 0L,
+    val baselinePostKeys: String = "",
 )
 
 data class ExtractionQueueItem(

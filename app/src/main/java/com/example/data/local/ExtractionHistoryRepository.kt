@@ -249,6 +249,8 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
                 put("likeCount", meta.likeCount)
                 put("commentCount", meta.commentCount)
                 put("viewOrPlayCount", meta.viewOrPlayCount)
+                put("isVideo", meta.isVideo)
+                put("videoUrl", meta.videoUrl)
             }.toString()
         }
 
@@ -272,6 +274,8 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
                     likeCount = o.optInt("likeCount", 0),
                     commentCount = o.optInt("commentCount", 0),
                     viewOrPlayCount = o.optInt("viewOrPlayCount", 0),
+                    isVideo = o.optBoolean("isVideo", false),
+                    videoUrl = o.optString("videoUrl"),
                 )
             }.getOrNull()
         }
