@@ -186,15 +186,53 @@ class InstagramExtendedApiClient(
             val candidates = listOf(
                 "https://www.instagram.com/api/v1/users/web_profile_info/?username=$enc",
                 "https://i.instagram.com/api/v1/users/web_profile_info/?username=$enc",
+                "https://www.instagram.com/$enc/?__a=1&__d=dis",
             )
             for (url in candidates) {
-                val u = tryGetJson(url, account)?.optJSONObject("data")?.optJSONObject("user")
+                val resp = tryGetJson(url, account) ?: continue
+                val u = resp.optJSONObject("data")?.optJSONObject("user")
+                    ?: resp.optJSONObject("graphql")?.optJSONObject("user")
+                    ?: resp.optJSONObject("user")
                 if (u != null) {
                     absorbWebUser(u)
                     return true
                 }
             }
             return false
+        }
+
+        fun parseCompactHumanCount(rawCount: String): Int {
+            val clean = rawCount.trim().replace(",", "").uppercase()
+            val num = clean.trimEnd('K', 'M', 'B').toDoubleOrNull() ?: return 0
+            return when {
+                clean.endsWith("B") -> (num * 1_000_000_000).toInt()
+                clean.endsWith("M") -> (num * 1_000_000).toInt()
+                clean.endsWith("K") -> (num * 1_000).toInt()
+                else -> num.toInt()
+            }
+        }
+
+        fun walkJsonForMatchingUser(node: Any?, targetLower: String, depth: Int = 0) {
+            if (node == null || depth > 10) return
+            when (node) {
+                is JSONObject -> {
+                    val u = node.optString("username")
+                    if (u.equals(targetLower, ignoreCase = true) &&
+                        (node.has("pk") || node.has("id") || node.has("full_name") || node.has("follower_count") || node.has("edge_followed_by"))
+                    ) {
+                        absorbWebUser(node)
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        walkJsonForMatchingUser(node.opt(keys.next()), targetLower, depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walkJsonForMatchingUser(node.opt(i), targetLower, depth + 1)
+                    }
+                }
+            }
         }
 
         when (target) {
@@ -211,10 +249,10 @@ class InstagramExtendedApiClient(
                 username = target.username
                 val enc = URLEncoder.encode(username, "UTF-8")
 
-                // 1. web_profile_info (www + i)
+                // 1. web_profile_info (www + i + __a=1)
                 enrichFromWebProfile(username)
 
-                // 2. usernameinfo (www + i) — very reliable fallback when web_profile_info returns 404
+                // 2. usernameinfo (www + i) — reliable fallback when web_profile_info returns 404
                 if (userId.isBlank() || (followers == 0 && biography.isBlank())) {
                     val unameInfoUrls = listOf(
                         "https://www.instagram.com/api/v1/users/$enc/usernameinfo/",
@@ -229,24 +267,29 @@ class InstagramExtendedApiClient(
                     }
                 }
 
-                // 3. topsearch exact username match -> resolves numeric userId
+                // 3. topsearch & users/search exact username match -> resolves numeric userId
                 if (userId.isBlank()) {
-                    val searchResp = tryGetJson(
+                    val searchUrls = listOf(
                         "https://www.instagram.com/api/v1/web/search/topsearch/?context=blended&query=$enc",
-                        account,
+                        "https://www.instagram.com/api/v1/users/search/?q=$enc",
                     )
-                    val usersArr = searchResp?.optJSONArray("users") ?: JSONArray()
-                    for (i in 0 until usersArr.length()) {
-                        val candidate = usersArr.optJSONObject(i)?.optJSONObject("user") ?: continue
-                        if (candidate.optString("username").equals(username, ignoreCase = true)) {
-                            absorbWebUser(candidate)
-                            break
+                    for (sUrl in searchUrls) {
+                        val searchResp = tryGetJson(sUrl, account) ?: continue
+                        val usersArr = searchResp.optJSONArray("users") ?: JSONArray()
+                        for (i in 0 until usersArr.length()) {
+                            val item = usersArr.optJSONObject(i) ?: continue
+                            val candidate = item.optJSONObject("user") ?: item
+                            if (candidate.optString("username").equals(username, ignoreCase = true)) {
+                                absorbWebUser(candidate)
+                                break
+                            }
                         }
+                        if (userId.isNotBlank()) break
                     }
                 }
 
-                // 4. HTML profile page fallback -> extract numeric userId & meta tags
-                if (userId.isBlank()) {
+                // 4. HTML profile page fallback -> extract embedded JSON, numeric userId & meta tags
+                if (userId.isBlank() || followers == 0 || fullName.isBlank()) {
                     val (code, html) = runCatching {
                         coreClient.executeTextGet(
                             url = "https://www.instagram.com/$enc/",
@@ -255,22 +298,58 @@ class InstagramExtendedApiClient(
                     }.getOrDefault(0 to "")
 
                     if (code in 200..299 && html.isNotBlank()) {
-                        val uidMatch = Regex("\"profilePage_(\\d+)\"").find(html)?.groupValues?.getOrNull(1)
-                            ?: Regex("\"user_id\"\\s*:\\s*\"(\\d+)\"").find(html)?.groupValues?.getOrNull(1)
-                            ?: Regex("\"id\"\\s*:\\s*\"(\\d+)\"\\s*,\\s*\"is_business").find(html)?.groupValues?.getOrNull(1)
-                        if (!uidMatch.isNullOrBlank()) {
-                            userId = uidMatch
+                        // Parse any SSR JSON script blocks first
+                        val scriptRegex = Regex(
+                            "<script[^>]*type=[\"']application/json[\"'][^>]*>(.*?)</script>",
+                            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+                        )
+                        scriptRegex.findAll(html).forEach { match ->
+                            val rawJson = match.groupValues.getOrNull(1).orEmpty()
+                            if (rawJson.contains(username, ignoreCase = true)) {
+                                runCatching { JSONObject(rawJson) }.getOrNull()?.let { obj ->
+                                    walkJsonForMatchingUser(obj, username)
+                                }
+                            }
+                        }
+
+                        if (userId.isBlank()) {
+                            val escapedName = Regex.escape(username)
+                            val uidMatch = Regex("profilePage_(\\d+)").find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"profile_id\"\\s*:\\s*\"(\\d+)\"").find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"target_id\"\\s*:\\s*\"(\\d+)\"").find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"user_id\"\\s*:\\s*\"(\\d+)\"").find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"(?:pk|id)\"\\s*:\\s*\"(\\d{4,20})\"\\s*,\\s*\"username\"\\s*:\\s*\"$escapedName\"", RegexOption.IGNORE_CASE)
+                                    .find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"username\"\\s*:\\s*\"$escapedName\"[^}]{0,220}\"(?:pk|id)\"\\s*:\\s*\"(\\d{4,20})\"", RegexOption.IGNORE_CASE)
+                                    .find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"id\"\\s*:\\s*\"(\\d+)\"\\s*,\\s*\"is_business").find(html)?.groupValues?.getOrNull(1)
+                            if (!uidMatch.isNullOrBlank()) {
+                                userId = uidMatch
+                            }
                         }
                         if (fullName.isBlank()) {
-                            val titleMeta = Regex("<meta\\s+(?:property|name)=\"og:title\"\\s+content=\"([^\"]+)\"")
+                            val titleMeta = Regex("<meta\\s+(?:property|name)=[\"']og:title[\"']\\s+content=[\"']([^\"']+)[\"']")
                                 .find(html)?.groupValues?.getOrNull(1).orEmpty()
                             if (titleMeta.contains("(@")) {
                                 fullName = titleMeta.substringBefore("(@").trim()
                             }
                         }
                         if (picHd.isBlank()) {
-                            picHd = Regex("<meta\\s+(?:property|name)=\"og:image\"\\s+content=\"([^\"]+)\"")
+                            picHd = Regex("<meta\\s+(?:property|name)=[\"']og:image[\"']\\s+content=[\"']([^\"']+)[\"']")
                                 .find(html)?.groupValues?.getOrNull(1).orEmpty()
+                        }
+                        if (followers == 0 && following == 0 && posts == 0) {
+                            val descMeta = Regex("<meta\\s+(?:property|name)=[\"']description[\"']\\s+content=[\"']([^\"']+)[\"']")
+                                .find(html)?.groupValues?.getOrNull(1)
+                                ?: Regex("<meta\\s+(?:property|name)=[\"']og:description[\"']\\s+content=[\"']([^\"']+)[\"']")
+                                    .find(html)?.groupValues?.getOrNull(1)
+                                ?: ""
+                            Regex("([\\d.,]+[KMBkmb]?)\\s+Followers", RegexOption.IGNORE_CASE)
+                                .find(descMeta)?.groupValues?.getOrNull(1)?.let { followers = parseCompactHumanCount(it) }
+                            Regex("([\\d.,]+[KMBkmb]?)\\s+Following", RegexOption.IGNORE_CASE)
+                                .find(descMeta)?.groupValues?.getOrNull(1)?.let { following = parseCompactHumanCount(it) }
+                            Regex("([\\d.,]+[KMBkmb]?)\\s+Posts", RegexOption.IGNORE_CASE)
+                                .find(descMeta)?.groupValues?.getOrNull(1)?.let { posts = parseCompactHumanCount(it) }
                         }
                     }
                 }
@@ -344,20 +423,27 @@ class InstagramExtendedApiClient(
             }
         }
 
-        // 2. Bloks about_this_account endpoint (returns creation year + former usernames count)
-        val bloksResult = runCatching {
-            coreClient.executeRawPostForm(
-                url = "https://www.instagram.com/api/v1/bloks/apps/com.bloks.www.ig.about_this_account/",
-                formParams = mapOf(
-                    "referer_type" to "ProfileMore",
-                    "target_user_id" to userId,
-                ),
-                cookieHeader = account.sessionCookie,
-                csrfToken = account.csrfToken,
-            )
-        }.getOrNull()
-        if (bloksResult != null && bloksResult.first in 200..299 && bloksResult.second.isNotBlank()) {
-            rawPayloads.add(bloksResult.second)
+        // 2. Bloks about_this_account endpoint (www + i)
+        val bloksUrls = listOf(
+            "https://www.instagram.com/api/v1/bloks/apps/com.bloks.www.ig.about_this_account/",
+            "https://i.instagram.com/api/v1/bloks/apps/com.bloks.www.ig.about_this_account/",
+        )
+        for (bloksUrl in bloksUrls) {
+            val bloksResult = runCatching {
+                coreClient.executeRawPostForm(
+                    url = bloksUrl,
+                    formParams = mapOf(
+                        "referer_type" to "ProfileMore",
+                        "target_user_id" to userId,
+                    ),
+                    cookieHeader = account.sessionCookie,
+                    csrfToken = account.csrfToken,
+                )
+            }.getOrNull()
+            if (bloksResult != null && bloksResult.first in 200..299 && bloksResult.second.isNotBlank()) {
+                rawPayloads.add(bloksResult.second)
+                break
+            }
         }
 
         if (rawPayloads.isEmpty()) return AboutAccountDetails()
@@ -605,9 +691,11 @@ class InstagramExtendedApiClient(
         val nowMillis = System.currentTimeMillis()
         val collected = LinkedHashMap<String, HashtagPost>()
 
+        val validShortcodeRegex = Regex("^[A-Za-z0-9_-]{6,32}$")
+
         fun addMediaNode(mediaObj: JSONObject) {
             val shortcode = mediaObj.optString("code").ifBlank { mediaObj.optString("shortcode") }
-            if (shortcode.isBlank()) return
+            if (shortcode.isBlank() || !validShortcodeRegex.matches(shortcode)) return
             val mediaId = mediaObj.optString("pk").ifBlank { mediaObj.optString("id") }
             val productType = mediaObj.optString("product_type")
             val isVideo = mediaObj.optBoolean("is_video", false)
@@ -657,11 +745,24 @@ class InstagramExtendedApiClient(
         }
 
         fun walkJsonForMedias(node: Any?, depth: Int = 0) {
-            if (node == null || depth > 9) return
+            if (node == null || depth > 12) return
             when (node) {
                 is JSONObject -> {
                     val hasCode = node.has("code") || node.has("shortcode")
-                    val hasMediaMarker = node.has("pk") || node.has("id") || node.has("media_type") || node.has("display_url")
+                    val hasMediaMarker = node.has("pk") ||
+                        node.has("id") ||
+                        node.has("media_type") ||
+                        node.has("display_url") ||
+                        node.has("image_versions2") ||
+                        node.has("caption") ||
+                        node.has("taken_at") ||
+                        node.has("taken_at_timestamp") ||
+                        node.has("like_count") ||
+                        node.has("comment_count") ||
+                        node.has("user") ||
+                        node.has("owner") ||
+                        node.has("thumbnail_src") ||
+                        node.has("carousel_media")
                     if (hasCode && hasMediaMarker) {
                         addMediaNode(node)
                     }
@@ -679,12 +780,23 @@ class InstagramExtendedApiClient(
             }
         }
 
-        // 1. Primary GET endpoints (web_info, feed/tag, logged_out_web_info, explore __a=1)
+        // 1. Primary GET endpoints (web_info, feed/tag, top_serp, explore __a=1, GraphQL)
+        val gqlTagVars = URLEncoder.encode(
+            JSONObject().apply {
+                put("tag_name", cleanTag)
+                put("first", 24)
+            }.toString(),
+            "UTF-8",
+        )
         val getUrls = listOf(
             "https://www.instagram.com/api/v1/tags/web_info/?tag_name=$encodedTag",
             "https://www.instagram.com/api/v1/feed/tag/$encodedTag/",
+            "https://i.instagram.com/api/v1/feed/tag/$encodedTag/",
+            "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedHashQuery&search_surface=web_top_search",
             "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedHashQuery",
+            "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?query=$encodedTag",
             "https://www.instagram.com/explore/tags/$encodedTag/?__a=1&__d=dis",
+            "https://www.instagram.com/graphql/query/?query_hash=9b498c08113f1e09617a1703c22b2f32&variables=$gqlTagVars",
             "https://www.instagram.com/api/v1/tags/logged_out_web_info/?tag_name=$encodedTag",
         )
         for (url in getUrls) {
@@ -692,29 +804,62 @@ class InstagramExtendedApiClient(
             if (resp != null) {
                 walkJsonForMedias(resp)
             }
-            if (collected.size >= 15) break
+            if (collected.size >= 18) break
         }
 
-        // 2. POST /api/v1/tags/{tag}/sections/ (recent & top tabs)
-        if (collected.size < 10) {
-            for (tab in listOf("recent", "top")) {
-                val (code, body) = runCatching {
-                    coreClient.executeRawPostForm(
-                        url = "https://www.instagram.com/api/v1/tags/$encodedTag/sections/",
-                        formParams = mapOf(
-                            "tab" to tab,
-                            "include_persistent" to "0",
-                        ),
-                        cookieHeader = account.sessionCookie,
-                        csrfToken = account.csrfToken,
-                        referer = "https://www.instagram.com/explore/tags/$encodedTag/",
-                    )
-                }.getOrDefault(0 to "")
-                if (code in 200..299 && body.isNotBlank()) {
-                    val secJson = runCatching { JSONObject(body) }.getOrNull()
-                    walkJsonForMedias(secJson)
+        // 2. POST /api/v1/tags/{tag}/sections/ (www + i, recent & top tabs)
+        if (collected.size < 12) {
+            val sectionUrls = listOf(
+                "https://www.instagram.com/api/v1/tags/$encodedTag/sections/",
+                "https://i.instagram.com/api/v1/tags/$encodedTag/sections/",
+            )
+            outer@ for (secUrl in sectionUrls) {
+                for (tab in listOf("recent", "top")) {
+                    val (code, body) = runCatching {
+                        coreClient.executeRawPostForm(
+                            url = secUrl,
+                            formParams = mapOf(
+                                "tab" to tab,
+                                "include_persistent" to "0",
+                            ),
+                            cookieHeader = account.sessionCookie,
+                            csrfToken = account.csrfToken,
+                            referer = "https://www.instagram.com/explore/tags/$encodedTag/",
+                        )
+                    }.getOrDefault(0 to "")
+                    if (code in 200..299 && body.isNotBlank()) {
+                        val secJson = runCatching { JSONObject(body) }.getOrNull()
+                        walkJsonForMedias(secJson)
+                    }
+                    if (collected.size >= 18) break@outer
                 }
-                if (collected.size >= 15) break
+            }
+        }
+
+        // 3. HTML SSR fallback: fetch explore/tags/{tag}/ and walk embedded JSON script blocks
+        if (collected.size < 6) {
+            val (htmlCode, html) = runCatching {
+                coreClient.executeTextGet(
+                    url = "https://www.instagram.com/explore/tags/$encodedTag/",
+                    cookieHeader = account.sessionCookie,
+                )
+            }.getOrDefault(0 to "")
+
+            if (htmlCode in 200..299 && html.isNotBlank()) {
+                val scriptRegex = Regex(
+                    "<script[^>]*type=[\"']application/json[\"'][^>]*>(.*?)</script>",
+                    setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+                )
+                scriptRegex.findAll(html).forEach { match ->
+                    val rawScript = match.groupValues.getOrNull(1).orEmpty()
+                    if (rawScript.contains("code", ignoreCase = true) ||
+                        rawScript.contains("shortcode", ignoreCase = true)
+                    ) {
+                        runCatching { JSONObject(rawScript) }.getOrNull()?.let { obj ->
+                            walkJsonForMedias(obj)
+                        }
+                    }
+                }
             }
         }
 

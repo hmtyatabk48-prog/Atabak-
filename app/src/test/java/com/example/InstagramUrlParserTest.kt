@@ -92,6 +92,10 @@ class InstagramUrlParserTest {
         assertTrue(lqvpUser is com.example.util.ProfileLookupTarget.ByUsername)
         assertEquals("atajsgf", (lqvpUser as com.example.util.ProfileLookupTarget.ByUsername).username)
 
+        val avptBidiUser = InstagramUrlParser.parseProfileInput("\u200Fhttps://www.instagram.com/atajsgf?avpt=MXZnb3k3Ymtjdm5weA==\u200E")
+        assertTrue(avptBidiUser is com.example.util.ProfileLookupTarget.ByUsername)
+        assertEquals("atajsgf", (avptBidiUser as com.example.util.ProfileLookupTarget.ByUsername).username)
+
         assertNull(InstagramUrlParser.parseProfileInput("https://www.instagram.com/p/DdURPsZsMYj/"))
     }
 
@@ -100,6 +104,7 @@ class InstagramUrlParserTest {
         assertEquals("tehran", InstagramUrlParser.normalizeHashtag("#Tehran"))
         assertEquals("ai_news", InstagramUrlParser.normalizeHashtag(" ai_news "))
         assertEquals("تهران", InstagramUrlParser.normalizeHashtag("#تهران"))
+        assertEquals("مشهدی", InstagramUrlParser.normalizeHashtag("\u200F#مشهدی\u200E"))
         assertEquals("برنامه_نویسی", InstagramUrlParser.normalizeHashtag("  #برنامه_نویسی "))
     }
 

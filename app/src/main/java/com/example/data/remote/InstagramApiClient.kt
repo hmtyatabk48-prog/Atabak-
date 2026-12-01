@@ -1296,8 +1296,14 @@ class InstagramApiClient {
             .url(url)
             .get()
             .header("User-Agent", userAgent)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
             .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
+            .header("Referer", "https://www.instagram.com/")
+            .header("Sec-Fetch-Dest", "document")
+            .header("Sec-Fetch-Mode", "navigate")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-User", "?1")
+            .header("Upgrade-Insecure-Requests", "1")
             .apply {
                 if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
             }
@@ -1325,6 +1331,8 @@ class InstagramApiClient {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
+        val isSubdomainApi = url.startsWith("https://i.instagram.com", ignoreCase = true)
+        val fetchSite = if (isSubdomainApi) "same-site" else "same-origin"
 
         var attempt = 0
         while (true) {
@@ -1342,7 +1350,7 @@ class InstagramApiClient {
                 .header("X-Requested-With", "XMLHttpRequest")
                 .header("Sec-Fetch-Dest", "empty")
                 .header("Sec-Fetch-Mode", "cors")
-                .header("Sec-Fetch-Site", "same-origin")
+                .header("Sec-Fetch-Site", fetchSite)
                 .apply {
                     if (csrfToken.isNotBlank()) header("X-CSRFToken", csrfToken)
                     if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
@@ -1459,6 +1467,11 @@ class InstagramApiClient {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
+        val fetchSite = if (url.startsWith("https://i.instagram.com", ignoreCase = true)) {
+            "same-site"
+        } else {
+            "same-origin"
+        }
         val bodyBuilder = FormBody.Builder()
         formParams.forEach { (k, v) -> bodyBuilder.add(k, v) }
         val request = Request.Builder()
@@ -1474,7 +1487,7 @@ class InstagramApiClient {
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Site", fetchSite)
             .apply {
                 if (csrfToken.isNotBlank()) header("X-CSRFToken", csrfToken)
                 if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)

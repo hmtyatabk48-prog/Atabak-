@@ -34,8 +34,12 @@ object InstagramUrlParser {
     private val INLINE_POST_URL_REGEX =
         Regex("https?://(?:www\\.|m\\.)?(?:instagram\\.com|instagr\\.am)/(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?")
 
+    private fun stripBidiAndSpaces(raw: String): String {
+        return raw.replace(Regex("[\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "").trim()
+    }
+
     fun parsePostOrCommentUrl(rawInput: String): ParsedInstagramUrl? {
-        val trimmed = rawInput.trim()
+        val trimmed = stripBidiAndSpaces(rawInput)
         if (trimmed.isEmpty()) return null
 
         val normalized = when {
@@ -85,7 +89,7 @@ object InstagramUrlParser {
     }
 
     fun parseProfileInput(rawInput: String): ProfileLookupTarget? {
-        val trimmed = rawInput.trim()
+        val trimmed = stripBidiAndSpaces(rawInput)
         if (trimmed.isEmpty()) return null
 
         if (NUMERIC_USER_ID_REGEX.matches(trimmed)) {
@@ -124,7 +128,7 @@ object InstagramUrlParser {
     }
 
     fun normalizeHashtag(rawInput: String): String {
-        return rawInput.trim()
+        return stripBidiAndSpaces(rawInput)
             .removePrefix("#")
             .trim()
             .replace(" ", "")

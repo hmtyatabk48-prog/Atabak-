@@ -152,7 +152,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             _dmUiState.update { it.copy(error = "حداقل یک نام کاربری یا لینک پیج اینستاگرام وارد کنید.") }
             return
         }
-        val tokens = raw.split(',', '،', '\n', ' ')
+        val tokens = raw.split(Regex("[\\s,،]+"))
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
