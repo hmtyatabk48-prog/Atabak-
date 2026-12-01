@@ -91,10 +91,10 @@ class WebViewInstagramBridge private constructor(
                 window.__igCapturedPayloads = window.__igCapturedPayloads || [];
                 function pushPayload(txt) {
                     if (!txt || typeof txt !== 'string') return;
-                    if (txt.length < 60 || txt.length > 650000) return;
+                    if (txt.length < 60 || txt.length > 1500000) return;
                     var trimmed = txt.trim();
                     if (!(trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[')) return;
-                    if (window.__igCapturedPayloads.length < 65) {
+                    if (window.__igCapturedPayloads.length < 100) {
                         window.__igCapturedPayloads.push(txt);
                     }
                 }
@@ -132,6 +132,15 @@ class WebViewInstagramBridge private constructor(
         })();
     """.trimIndent()
 
+    private fun ensureNonZeroLayout(wv: WebView) {
+        if (wv.width < 320 || wv.height < 480) {
+            val wSpec = android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY)
+            val hSpec = android.view.View.MeasureSpec.makeMeasureSpec(900, android.view.View.MeasureSpec.EXACTLY)
+            wv.measure(wSpec, hSpec)
+            wv.layout(0, 0, 1280, 900)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun ensureWebViewOnMain(userAgent: String): WebView = withContext(Dispatchers.Main) {
         val existing = webView
@@ -140,6 +149,7 @@ class WebViewInstagramBridge private constructor(
                 existing.settings.userAgentString = userAgent
                 lastSyncedUserAgent = userAgent
             }
+            ensureNonZeroLayout(existing)
             return@withContext existing
         }
 
@@ -151,6 +161,8 @@ class WebViewInstagramBridge private constructor(
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
                 loadsImagesAutomatically = false
                 blockNetworkImage = true
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -184,6 +196,7 @@ class WebViewInstagramBridge private constructor(
                 }
             }
         }
+        ensureNonZeroLayout(created)
         webView = created
         created
     }
@@ -256,6 +269,7 @@ class WebViewInstagramBridge private constructor(
     private suspend fun navigateAndWait(wv: WebView, url: String, timeoutMs: Long = 18000L): String? {
         val loadDeferred = CompletableDeferred<String>()
         withContext(Dispatchers.Main) {
+            ensureNonZeroLayout(wv)
             currentPageLoadDeferred = loadDeferred
             wv.loadUrl(url)
         }
@@ -431,12 +445,12 @@ class WebViewInstagramBridge private constructor(
                 })();
             """.trimIndent()
 
-            val maxSteps = if (isTagOrExplore) 12 else 10
+            val maxSteps = if (isTagOrExplore) 14 else 10
             for (step in 0 until maxSteps) {
-                kotlinx.coroutines.delay(if (step == 0) 850L else 540L)
-                if ((step == 2 || step == 5) && !isAccountsPage) {
+                kotlinx.coroutines.delay(if (step == 0) 1000L else 600L)
+                if ((step == 2 || step == 4 || step == 7) && !isAccountsPage) {
                     withContext(Dispatchers.Main) {
-                        wv.evaluateJavascript("try { window.scrollBy(0, 480); } catch(e){}", null)
+                        wv.evaluateJavascript("try { window.scrollBy(0, 650); } catch(e){}", null)
                     }
                 }
                 val rawProbe = evalJsString(wv, probeScript, 2000L) ?: continue
@@ -448,7 +462,7 @@ class WebViewInstagramBridge private constructor(
 
                 val hydrated = when {
                     isAccountsPage -> bodyLen > 40 && (pCount > 0 || step >= 1)
-                    isTagOrExplore -> (linkCount >= 6 && step >= 2) || (pCount >= 3 && step >= 3) || (linkCount >= 1 && step >= 6)
+                    isTagOrExplore -> (linkCount >= 8 && step >= 2) || (linkCount >= 3 && step >= 7) || (linkCount >= 1 && step >= 10)
                     else -> (hasStats && pCount >= 1 && step >= 1) || (hasStats && bodyLen > 120 && step >= 2)
                 }
                 if (hydrated) break
@@ -679,8 +693,43 @@ class WebViewInstagramBridge private constructor(
         }
     }
 
+    private suspend fun dismissBlockingDialogs(wv: WebView) {
+        evalJsString(
+            wv,
+            """
+            (function(){
+                var dialogs = document.querySelectorAll('[role="dialog"]');
+                for (var d = 0; d < dialogs.length; d++) {
+                    var dlg = dialogs[d];
+                    // Never close a New Message / Share recipient search dialog
+                    if (dlg.querySelector('input[name="queryBox"], input[placeholder*="Search"], input[placeholder*="جستجو"]')) {
+                        continue;
+                    }
+                    var btns = dlg.querySelectorAll('button, [role="button"]');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim();
+                        if (/^(not now|cancel|skip|close|dismiss|later|بعداً|الان نه|رد کردن|لغو|بستن)$/i.test(t) ||
+                            /turn on notifications|save info|save your login/i.test(dlg.innerText || '') && /not now|بعداً|الان نه/i.test(t)) {
+                            btns[i].click();
+                            return 'dismissed:' + t;
+                        }
+                    }
+                    var closeSvg = dlg.querySelector('svg[aria-label="Close"], svg[aria-label="بستن"]');
+                    if (closeSvg && /pin|encrypt|code|رمزگذاری|کد/i.test(dlg.innerText || '')) {
+                        (closeSvg.closest('[role="button"], button') || closeSvg).click();
+                        return 'closed_e2ee';
+                    }
+                }
+                return 'none';
+            })();
+            """.trimIndent(),
+            1800L,
+        )
+    }
+
     /**
-     * Sends a DM using Instagram's live web UI inside Chromium (works even when REST broadcast/text is disabled or LightSpeed is active).
+     * Sends a DM using Instagram's live web UI inside Chromium (tries direct thread, profile Message button,
+     * and inbox New Message compose flow).
      */
     suspend fun sendDmViaWebUi(
         targetUsername: String,
@@ -699,178 +748,221 @@ class WebViewInstagramBridge private constructor(
             }
             val wv = ensureWebViewOnMain(userAgent)
 
-            val startUrl = if (existingThreadId.isNotBlank()) {
-                "https://www.instagram.com/direct/t/$existingThreadId/"
-            } else {
-                "https://www.instagram.com/direct/new/"
-            }
-            val loaded = navigateAndWait(wv, startUrl, 20000L)
-                ?: return@withLock WebViewDmSendResult(sent = false, error = "مهلت بارگذاری صفحه دایرکت تمام شد")
-            if (loaded.contains("accounts/login", ignoreCase = true)) {
-                return@withLock WebViewDmSendResult(sent = false, error = "نیاز به ورود مجدد به اینستاگرام در مرورگر")
-            }
+            val composerSelector =
+                "div[role=\"textbox\"][data-lexical-editor=\"true\"], " +
+                    "div[role=\"textbox\"][contenteditable=\"true\"], " +
+                    "div[contenteditable=\"true\"][aria-label*=\"Message\"], " +
+                    "div[contenteditable=\"true\"][aria-label*=\"پیام\"], " +
+                    "div[contenteditable=\"true\"], " +
+                    "textarea[placeholder*=\"Message\"], " +
+                    "textarea[placeholder*=\"پیام\"]"
 
-            kotlinx.coroutines.delay(2200L)
-
-            // Dismiss any "Turn on Notifications" modal if present
-            evalJsString(
-                wv,
-                """
-                (function(){
-                    var btns = document.querySelectorAll('[role="dialog"] button');
-                    for (var i = 0; i < btns.length; i++) {
-                        var t = (btns[i].innerText || '').trim();
-                        if (/not now|cancel|بعداً|الان نه|لغو/i.test(t)) { btns[i].click(); return 'dismissed'; }
+            suspend fun pollForComposer(maxSteps: Int = 8): Pair<Boolean, String> {
+                var resolvedTid = existingThreadId
+                for (step in 0 until maxSteps) {
+                    kotlinx.coroutines.delay(if (step == 0) 900L else 650L)
+                    if (step == 0 || step == 2) dismissBlockingDialogs(wv)
+                    val statusJson = evalJsString(
+                        wv,
+                        """
+                        (function(){
+                            var box = document.querySelector(${JSONObject.quote(composerSelector)});
+                            var href = window.location.href || '';
+                            var m = href.match(/\/direct\/t\/(\d+)/);
+                            return JSON.stringify({ hasBox: !!box, threadId: m ? m[1] : '' });
+                        })();
+                        """.trimIndent(),
+                        1800L,
+                    )
+                    val obj = runCatching { JSONObject(statusJson ?: "{}") }.getOrNull()
+                    val tid = obj?.optString("threadId").orEmpty()
+                    if (tid.isNotBlank()) resolvedTid = tid
+                    if (obj?.optBoolean("hasBox", false) == true) {
+                        return true to resolvedTid
                     }
-                    return 'none';
-                })();
-                """.trimIndent(),
-                1500L,
-            )
+                }
+                return false to resolvedTid
+            }
 
-            // If we opened /direct/new/, search for targetUsername and open the chat
-            if (existingThreadId.isBlank()) {
-                val searchRes = evalJsString(
-                    wv,
-                    """
-                    (function(){
-                        var uname = ${JSONObject.quote(cleanTarget)};
-                        var inp = document.querySelector('input[name="queryBox"], input[placeholder*="Search"], input[placeholder*="جستجو"]');
-                        if (!inp) return 'no_input';
-                        inp.focus();
-                        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                        setter.call(inp, uname);
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        inp.dispatchEvent(new Event('change', { bubbles: true }));
-                        return 'typed';
-                    })();
-                    """.trimIndent(),
-                    2500L,
-                ).orEmpty()
+            val cleanTidHint = existingThreadId.trim().takeUnless { it.startsWith("web_") }.orEmpty()
+            var resolvedThreadId = cleanTidHint
+            var composerReady = false
 
-                if (searchRes == "no_input") {
-                    // Maybe /direct/new/ wasn't opened on mobile layout; try /direct/inbox/ and New Message button
-                    navigateAndWait(wv, "https://www.instagram.com/direct/inbox/", 16000L)
-                    kotlinx.coroutines.delay(1800L)
+            // Strategy 1: Open known thread directly if we already have a real numeric threadId
+            if (cleanTidHint.isNotBlank()) {
+                val loaded = navigateAndWait(wv, "https://www.instagram.com/direct/t/$cleanTidHint/", 20000L)
+                if (loaded != null && loaded.contains("accounts/login", ignoreCase = true)) {
+                    return@withLock WebViewDmSendResult(sent = false, error = "نیاز به ورود مجدد به اینستاگرام در مرورگر")
+                }
+                if (loaded != null) {
+                    val (ready, tid) = pollForComposer(9)
+                    composerReady = ready
+                    if (tid.isNotBlank()) resolvedThreadId = tid
+                }
+            }
+
+            // Strategy 2: Open target user's profile page and click the "Message / پیام" button
+            if (!composerReady && cleanTarget.isNotBlank()) {
+                val profileUrl = "https://www.instagram.com/${java.net.URLEncoder.encode(cleanTarget, "UTF-8")}/"
+                val loadedProfile = navigateAndWait(wv, profileUrl, 20000L)
+                if (loadedProfile != null && loadedProfile.contains("accounts/login", ignoreCase = true)) {
+                    return@withLock WebViewDmSendResult(sent = false, error = "نیاز به ورود مجدد به اینستاگرام در مرورگر")
+                }
+                if (loadedProfile != null) {
+                    var clickedMessage = false
+                    for (step in 0 until 8) {
+                        kotlinx.coroutines.delay(if (step == 0) 1100L else 650L)
+                        dismissBlockingDialogs(wv)
+                        val clickMsgRes = evalJsString(
+                            wv,
+                            """
+                            (function(){
+                                var btns = document.querySelectorAll('header [role="button"], header button, main [role="button"], main button, [role="button"], button');
+                                for (var i = 0; i < btns.length; i++) {
+                                    var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim();
+                                    if (/^(message|send message|پیام|ارسال پیام)$/i.test(t)) {
+                                        btns[i].click();
+                                        return 'clicked:' + t;
+                                    }
+                                }
+                                return 'no_btn';
+                            })();
+                            """.trimIndent(),
+                            2000L,
+                        ).orEmpty()
+                        if (clickMsgRes.startsWith("clicked:")) {
+                            clickedMessage = true
+                            break
+                        }
+                    }
+                    if (clickedMessage) {
+                        val (ready, tid) = pollForComposer(10)
+                        composerReady = ready
+                        if (tid.isNotBlank()) resolvedThreadId = tid
+                    }
+                }
+            }
+
+            // Strategy 3: Fallback to /direct/inbox/ -> click New Message -> search username -> Chat
+            if (!composerReady && cleanTarget.isNotBlank()) {
+                val inboxLoaded = navigateAndWait(wv, "https://www.instagram.com/direct/inbox/", 20000L)
+                if (inboxLoaded != null && !inboxLoaded.contains("accounts/login", ignoreCase = true)) {
+                    kotlinx.coroutines.delay(2000L)
+                    dismissBlockingDialogs(wv)
                     evalJsString(
                         wv,
                         """
                         (function(){
-                            var b = document.querySelector('[aria-label*="New message"], [aria-label*="پیام جدید"], svg[aria-label*="New message"]');
+                            var b = document.querySelector('[aria-label*="New message"], [aria-label*="پیام جدید"], a[href*="/direct/new"], svg[aria-label*="New message"]');
                             if (b) { (b.closest('[role="button"], button, a') || b).click(); return 'opened_compose'; }
-                            var all = document.querySelectorAll('[role="button"], button');
-                            for (var i=0;i<all.length;i++){
-                                if (/send message|ارسال پیام/i.test(all[i].innerText || '')) { all[i].click(); return 'opened_compose'; }
+                            var all = document.querySelectorAll('[role="button"], button, a');
+                            for (var i = 0; i < all.length; i++) {
+                                var t = (all[i].innerText || all[i].getAttribute('aria-label') || '').trim();
+                                if (/^(send message|new message|ارسال پیام|پیام جدید)$/i.test(t)) {
+                                    all[i].click();
+                                    return 'opened_compose';
+                                }
                             }
                             return 'none';
                         })();
                         """.trimIndent(),
                         2000L,
                     )
-                    kotlinx.coroutines.delay(1200L)
-                    evalJsString(
+                    kotlinx.coroutines.delay(1400L)
+                    val typedQuery = evalJsString(
                         wv,
                         """
                         (function(){
                             var uname = ${JSONObject.quote(cleanTarget)};
-                            var inp = document.querySelector('input[name="queryBox"], input[placeholder*="Search"], input[placeholder*="جستجو"]');
+                            var inp = document.querySelector('input[name="queryBox"], [role="dialog"] input[type="text"], [role="dialog"] input, input[placeholder*="Search"], input[placeholder*="جستجو"]');
                             if (!inp) return 'no_input';
                             inp.focus();
                             var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
                             setter.call(inp, uname);
                             inp.dispatchEvent(new Event('input', { bubbles: true }));
+                            inp.dispatchEvent(new Event('change', { bubbles: true }));
                             return 'typed';
                         })();
                         """.trimIndent(),
-                        2000L,
-                    )
-                }
+                        2500L,
+                    ).orEmpty()
 
-                kotlinx.coroutines.delay(2100L)
-
-                val selectRes = evalJsString(
-                    wv,
-                    """
-                    (function(){
-                        var targetLower = ${JSONObject.quote(cleanTarget.lowercase())};
-                        var rows = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] label, div[role="button"], [role="option"]');
-                        var picked = false;
-                        for (var i = 0; i < rows.length; i++) {
-                            var txt = (rows[i].innerText || '').trim().toLowerCase();
-                            if (!txt) continue;
-                            var lines = txt.split('\n').map(function(s){ return s.trim().replace(/^@/, ''); });
-                            if (lines.indexOf(targetLower) >= 0) {
-                                rows[i].click();
-                                picked = true;
-                                break;
-                            }
-                        }
-                        if (!picked) {
-                            for (var j = 0; j < rows.length; j++) {
-                                var txt2 = (rows[j].innerText || '').trim().toLowerCase();
-                                if (txt2.indexOf(targetLower) >= 0 && txt2.length < 100) {
-                                    rows[j].click();
-                                    picked = true;
-                                    break;
+                    if (typedQuery == "typed") {
+                        kotlinx.coroutines.delay(2300L)
+                        val selectRes = evalJsString(
+                            wv,
+                            """
+                            (function(){
+                                var targetLower = ${JSONObject.quote(cleanTarget.lowercase())};
+                                var rows = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] label, [role="option"], [role="listitem"]');
+                                for (var i = 0; i < rows.length; i++) {
+                                    if (rows[i].querySelector('input[type="text"], input[name="queryBox"]')) continue;
+                                    var txt = (rows[i].innerText || '').trim().toLowerCase();
+                                    if (!txt) continue;
+                                    var lines = txt.split('\n').map(function(s){ return s.trim().replace(/^@/, ''); });
+                                    if (lines.indexOf(targetLower) >= 0) {
+                                        var cb = rows[i].querySelector('input[type="checkbox"], input[type="radio"]');
+                                        if (cb) cb.click();
+                                        rows[i].click();
+                                        return 'picked_exact';
+                                    }
                                 }
-                            }
-                        }
-                        return picked ? 'picked' : 'not_picked';
-                    })();
-                    """.trimIndent(),
-                    2500L,
-                ).orEmpty()
-
-                if (selectRes == "picked") {
-                    kotlinx.coroutines.delay(700L)
-                    evalJsString(
-                        wv,
-                        """
-                        (function(){
-                            var btns = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] button, [role="button"], button');
-                            for (var i = 0; i < btns.length; i++) {
-                                var t = (btns[i].innerText || '').trim();
-                                if (/^(chat|next|گفتگو|بعدی|شروع چت)$/i.test(t)) {
-                                    btns[i].click();
-                                    return 'clicked_chat';
+                                for (var j = 0; j < rows.length; j++) {
+                                    if (rows[j].querySelector('input[type="text"], input[name="queryBox"]')) continue;
+                                    var txt2 = (rows[j].innerText || '').trim().toLowerCase();
+                                    if (txt2.indexOf(targetLower) >= 0 && txt2.length < 100) {
+                                        rows[j].click();
+                                        return 'picked_partial';
+                                    }
                                 }
-                            }
-                            return 'no_chat_btn';
-                        })();
-                        """.trimIndent(),
-                        2000L,
-                    )
-                }
-            }
+                                return 'not_picked';
+                            })();
+                            """.trimIndent(),
+                            2500L,
+                        ).orEmpty()
 
-            // Wait up to 4.5s for the message composer textbox to appear
-            var resolvedThreadId = existingThreadId
-            var composerReady = false
-            for (step in 0 until 8) {
-                kotlinx.coroutines.delay(650L)
-                val statusJson = evalJsString(
-                    wv,
-                    """
-                    (function(){
-                        var box = document.querySelector('div[role="textbox"][contenteditable="true"], div[contenteditable="true"], textarea[placeholder*="Message"], textarea[placeholder*="پیام"]');
-                        var href = window.location.href || '';
-                        var m = href.match(/\/direct\/t\/(\d+)/);
-                        return JSON.stringify({ hasBox: !!box, threadId: m ? m[1] : '' });
-                    })();
-                    """.trimIndent(),
-                    1800L,
-                )
-                val obj = runCatching { JSONObject(statusJson ?: "{}") }.getOrNull()
-                val tid = obj?.optString("threadId").orEmpty()
-                if (tid.isNotBlank()) resolvedThreadId = tid
-                if (obj?.optBoolean("hasBox", false) == true) {
-                    composerReady = true
-                    break
+                        if (selectRes.startsWith("picked")) {
+                            kotlinx.coroutines.delay(750L)
+                            evalJsString(
+                                wv,
+                                """
+                                (function(){
+                                    var btns = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] button, [role="button"], button');
+                                    for (var i = 0; i < btns.length; i++) {
+                                        var t = (btns[i].innerText || '').trim();
+                                        if (/^(chat|next|گفتگو|بعدی|شروع چت)$/i.test(t)) {
+                                            btns[i].click();
+                                            return 'clicked_chat';
+                                        }
+                                    }
+                                    return 'no_chat_btn';
+                                })();
+                                """.trimIndent(),
+                                2000L,
+                            )
+                            val (ready, tid) = pollForComposer(9)
+                            composerReady = ready
+                            if (tid.isNotBlank()) resolvedThreadId = tid
+                        }
+                    }
                 }
             }
 
             if (!composerReady) {
-                AppLogger.warn("WebViewDM", "کادر تایپ پیام در دایرکت وب پیدا نشد", cleanTarget)
+                val diagJson = evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        return JSON.stringify({
+                            url: window.location.href || '',
+                            title: document.title || '',
+                            body: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 180) : ''
+                        });
+                    })();
+                    """.trimIndent(),
+                    1500L,
+                ).orEmpty()
+                AppLogger.warn("WebViewDM", "کادر تایپ پیام در دایرکت وب پیدا نشد", "$cleanTarget | $diagJson")
                 return@withLock WebViewDmSendResult(
                     sent = false,
                     threadId = resolvedThreadId,
@@ -878,33 +970,37 @@ class WebViewInstagramBridge private constructor(
                 )
             }
 
-            // Type messageText into composer and click Send / press Enter
+            // Type messageText into Lexical / React composer and click Send / press Enter
             val sendRes = evalJsString(
                 wv,
                 """
                 (function(){
                     var msg = ${JSONObject.quote(messageText)};
-                    var box = document.querySelector('div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
+                    var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
                     var ta = document.querySelector('textarea[placeholder*="Message"], textarea[placeholder*="پیام"]');
                     if (box) {
+                        box.click();
                         box.focus();
                         try {
                             document.execCommand('selectAll', false, null);
                             document.execCommand('insertText', false, msg);
                         } catch (e) {}
                         if ((box.innerText || '').trim().length === 0) {
+                            try {
+                                box.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: msg }));
+                            } catch (e2) {}
                             box.textContent = msg;
                             box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: msg }));
                         }
+                        return 'typed_msg';
                     } else if (ta) {
                         ta.focus();
                         var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
                         setter.call(ta, msg);
                         ta.dispatchEvent(new Event('input', { bubbles: true }));
-                    } else {
-                        return 'no_box';
+                        return 'typed_msg';
                     }
-                    return 'typed_msg';
+                    return 'no_box';
                 })();
                 """.trimIndent(),
                 2500L,
@@ -914,7 +1010,7 @@ class WebViewInstagramBridge private constructor(
                 return@withLock WebViewDmSendResult(sent = false, threadId = resolvedThreadId, error = "خطا در وارد کردن متن پیام")
             }
 
-            kotlinx.coroutines.delay(550L)
+            kotlinx.coroutines.delay(600L)
 
             evalJsString(
                 wv,
@@ -927,6 +1023,11 @@ class WebViewInstagramBridge private constructor(
                             sendBtns[i].click();
                             return 'clicked_send';
                         }
+                    }
+                    var sendSvg = document.querySelector('svg[aria-label*="Send"], svg[aria-label*="ارسال"]');
+                    if (sendSvg) {
+                        (sendSvg.closest('[role="button"], button') || sendSvg).click();
+                        return 'clicked_send_svg';
                     }
                     var box = document.querySelector('div[role="textbox"][contenteditable="true"], div[contenteditable="true"], textarea');
                     if (box) {
@@ -941,7 +1042,7 @@ class WebViewInstagramBridge private constructor(
                 2500L,
             )
 
-            kotlinx.coroutines.delay(1400L)
+            kotlinx.coroutines.delay(1600L)
 
             val verifyJson = evalJsString(
                 wv,
@@ -978,8 +1079,8 @@ class WebViewInstagramBridge private constructor(
     }
 
     /**
-     * Scans https://www.instagram.com/direct/inbox/ and partner threads inside WebView
-     * to capture XHR/LightSpeed payloads, latest message previews, and shared post URLs.
+     * Scans https://www.instagram.com/direct/inbox/, /direct/requests/, and partner threads inside WebView
+     * to capture XHR/GraphQL/LightSpeed payloads, latest message previews, and shared post URLs.
      */
     suspend fun scanDmInboxViaWebUi(
         partnerUsernames: List<String>,
@@ -992,112 +1093,142 @@ class WebViewInstagramBridge private constructor(
                 syncCookiesToManager(cookieHeader)
             }
             val wv = ensureWebViewOnMain(userAgent)
-            val loaded = navigateAndWait(wv, "https://www.instagram.com/direct/inbox/", 20000L)
-                ?: return@withLock WebViewDmScanResult()
-            if (loaded.contains("accounts/login", ignoreCase = true)) {
-                return@withLock WebViewDmScanResult()
-            }
 
-            kotlinx.coroutines.delay(3200L)
+            val targetNamesLower = partnerUsernames.map { it.removePrefix("@").trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+            val targetNamesJson = JSONArray(targetNamesLower).toString()
 
-            // Read inbox list & captured API payloads
-            val targetNamesJson = JSONArray(partnerUsernames.map { it.lowercase() }).toString()
-            val inboxScanJs = """
-                (function(){
-                    try {
-                        var targets = $targetNamesJson;
-                        var rows = document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="button"]');
-                        var previews = {};
-                        var threadIds = {};
-                        var latestOverall = '';
-                        for (var i = 0; i < rows.length; i++) {
-                            var row = rows[i];
-                            var href = row.getAttribute('href') || '';
-                            var tidMatch = href.match(/\/direct\/t\/(\d+)/);
-                            var tid = tidMatch ? tidMatch[1] : '';
-                            var txt = (row.innerText || '').trim();
-                            if (!txt || txt.length < 3 || txt.length > 350) continue;
-                            var lines = txt.split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
-                            if (lines.length === 0) continue;
-                            if (!latestOverall && lines.length >= 2 && !/^(Primary|General|Requests|اصلی|عمومی|درخواست)/i.test(lines[0])) {
-                                latestOverall = lines.join(' — ');
-                            }
-                            var lowerTxt = txt.toLowerCase();
-                            for (var t = 0; t < targets.length; t++) {
-                                var uname = targets[t];
-                                if (lowerTxt.indexOf(uname) >= 0) {
-                                    if (!previews[uname]) previews[uname] = lines.slice(0, 3).join(' • ');
-                                    if (tid && !threadIds[uname]) threadIds[uname] = tid;
-                                }
-                            }
-                        }
-                        return JSON.stringify({
-                            latestOverall: latestOverall,
-                            previews: previews,
-                            threadIds: threadIds,
-                            payloads: (window.__igCapturedPayloads || []).slice(0, 65)
-                        });
-                    } catch (e) {
-                        return '{}';
-                    }
-                })();
-            """.trimIndent()
-
-            val inboxRaw = evalJsString(wv, inboxScanJs, 4000L).orEmpty()
-            val inboxObj = runCatching { JSONObject(inboxRaw) }.getOrNull() ?: JSONObject()
-
-            val latestOverall = inboxObj.optString("latestOverall")
             val latestByUsername = mutableMapOf<String, String>()
             val threadIdByUsername = mutableMapOf<String, String>()
+            val matchedInInbox = mutableSetOf<String>()
             val allPayloads = mutableListOf<String>()
+            var latestOverall = ""
 
-            inboxObj.optJSONObject("previews")?.let { pObj ->
-                val keys = pObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = pObj.optString(k)
-                    if (v.isNotBlank()) latestByUsername[k] = v
+            suspend fun scanFolderPage(folderUrl: String) {
+                val loaded = navigateAndWait(wv, folderUrl, 20000L) ?: return
+                if (loaded.contains("accounts/login", ignoreCase = true)) return
+
+                // Poll up to 9s for thread rows to hydrate in the 1280x900 desktop viewport
+                for (step in 0 until 12) {
+                    kotlinx.coroutines.delay(if (step == 0) 1100L else 650L)
+                    if (step == 0 || step == 2) dismissBlockingDialogs(wv)
+                    val readyCount = evalJsString(
+                        wv,
+                        """
+                        (function(){
+                            return String(document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="grid"] [role="button"], [role="list"] [role="button"]').length);
+                        })();
+                        """.trimIndent(),
+                        1500L,
+                    )?.toIntOrNull() ?: 0
+                    if (readyCount >= 2 && step >= 2) break
                 }
-            }
-            inboxObj.optJSONObject("threadIds")?.let { tObj ->
-                val keys = tObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = tObj.optString(k)
-                    if (v.isNotBlank()) threadIdByUsername[k] = v
+
+                val inboxScanJs = """
+                    (function(){
+                        try {
+                            var targets = $targetNamesJson;
+                            var navIgnore = /^(primary|general|requests|hidden requests|messages|chats|home|search|explore|reels|notifications|create|profile|note|your note|new message|اصلی|عمومی|درخواست‌ها|درخواست‌های پیام|پیام‌ها|صفحه اصلی|جستجو|اکسپلور|ریلز|اعلان‌ها|ایجاد|پروفایل|یادداشت|یادداشت شما|پیام جدید)$/i;
+                            var rows = document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="grid"] [role="button"], [role="list"] [role="button"]');
+                            var previews = {};
+                            var threadIds = {};
+                            var matchedNames = [];
+                            var latestOverall = '';
+                            for (var i = 0; i < rows.length; i++) {
+                                var row = rows[i];
+                                var href = row.getAttribute('href') || '';
+                                var tidMatch = href.match(/\/direct\/t\/(\d+)/);
+                                var tid = tidMatch ? tidMatch[1] : '';
+                                var txt = (row.innerText || '').trim();
+                                if (!txt || txt.length < 3 || txt.length > 420) continue;
+                                var lines = txt.split('\n').map(function(s){ return s.trim(); }).filter(Boolean);
+                                if (lines.length === 0) continue;
+                                if (navIgnore.test(lines[0])) continue;
+                                if (!latestOverall && (lines.length >= 2 || tid)) {
+                                    latestOverall = lines.slice(0, 3).join(' — ');
+                                }
+                                var lowerTxt = txt.toLowerCase();
+                                for (var t = 0; t < targets.length; t++) {
+                                    var uname = targets[t];
+                                    if (lowerTxt.indexOf(uname) >= 0) {
+                                        if (matchedNames.indexOf(uname) < 0) matchedNames.push(uname);
+                                        if (!previews[uname]) previews[uname] = lines.slice(0, 3).join(' • ');
+                                        if (tid && !threadIds[uname]) threadIds[uname] = tid;
+                                    }
+                                }
+                            }
+                            return JSON.stringify({
+                                latestOverall: latestOverall,
+                                previews: previews,
+                                threadIds: threadIds,
+                                matchedNames: matchedNames,
+                                payloads: (window.__igCapturedPayloads || []).slice(0, 100)
+                            });
+                        } catch (e) {
+                            return '{}';
+                        }
+                    })();
+                """.trimIndent()
+
+                val inboxRaw = evalJsString(wv, inboxScanJs, 4000L).orEmpty()
+                val inboxObj = runCatching { JSONObject(inboxRaw) }.getOrNull() ?: JSONObject()
+                if (latestOverall.isBlank()) {
+                    latestOverall = inboxObj.optString("latestOverall")
                 }
-            }
-            inboxObj.optJSONArray("payloads")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val p = arr.optString(i)
-                    if (p.isNotBlank()) allPayloads.add(p)
+                inboxObj.optJSONObject("previews")?.let { pObj ->
+                    val keys = pObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = pObj.optString(k)
+                        if (v.isNotBlank() && !latestByUsername.containsKey(k)) latestByUsername[k] = v
+                    }
+                }
+                inboxObj.optJSONObject("threadIds")?.let { tObj ->
+                    val keys = tObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = tObj.optString(k)
+                        if (v.isNotBlank() && !threadIdByUsername.containsKey(k)) threadIdByUsername[k] = v
+                    }
+                }
+                inboxObj.optJSONArray("matchedNames")?.let { mArr ->
+                    for (i in 0 until mArr.length()) {
+                        val u = mArr.optString(i)
+                        if (u.isNotBlank()) matchedInInbox.add(u)
+                    }
+                }
+                inboxObj.optJSONArray("payloads")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optString(i)
+                        if (p.isNotBlank() && p !in allPayloads) allPayloads.add(p)
+                    }
                 }
             }
 
-            // Visit known/discovered partner threads (up to 4) to read post share links and recent messages
+            scanFolderPage("https://www.instagram.com/direct/inbox/")
+
+            // Check Message Requests folder too if any partners haven't been spotted yet
+            val missingFromPrimary = targetNamesLower.any { uname ->
+                !matchedInInbox.contains(uname) && knownThreadIdsByUsername[uname].isNullOrBlank()
+            }
+            if (missingFromPrimary) {
+                scanFolderPage("https://www.instagram.com/direct/requests/")
+            }
+
             val threadMessagesByThreadId = mutableMapOf<String, List<String>>()
             val sharedPostUrlsByThreadId = mutableMapOf<String, List<String>>()
 
-            val threadsToInspect = linkedMapOf<String, String>() // username -> threadId
-            partnerUsernames.forEach { rawName ->
-                val lower = rawName.lowercase()
-                val tid = threadIdByUsername[lower].orEmpty()
-                    .ifBlank { knownThreadIdsByUsername[lower].orEmpty() }
-                if (tid.isNotBlank()) {
-                    threadsToInspect[lower] = tid
-                }
-            }
-
-            for ((uname, tid) in threadsToInspect.entries.take(4)) {
-                val threadLoaded = navigateAndWait(wv, "https://www.instagram.com/direct/t/$tid/", 16000L)
-                if (threadLoaded == null) continue
-                kotlinx.coroutines.delay(2200L)
+            suspend fun readCurrentlyOpenThread(uname: String, fallbackTid: String): String {
+                kotlinx.coroutines.delay(2400L)
+                dismissBlockingDialogs(wv)
                 val readThreadJs = """
                     (function(){
                         try {
+                            var href = window.location.href || '';
+                            var m = href.match(/\/direct\/t\/(\d+)/);
+                            var tid = m ? m[1] : '';
                             var urls = [];
                             var seenUrl = {};
-                            var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"]');
+                            var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
                             for (var i = 0; i < anchors.length; i++) {
                                 var h = anchors[i].href || anchors[i].getAttribute('href') || '';
                                 if (h && !seenUrl[h]) { seenUrl[h] = true; urls.push(h); }
@@ -1113,9 +1244,10 @@ class WebViewInstagramBridge private constructor(
                                 }
                             }
                             return JSON.stringify({
+                                threadId: tid,
                                 urls: urls,
-                                msgs: msgs.slice(-25),
-                                payloads: (window.__igCapturedPayloads || []).slice(0, 65)
+                                msgs: msgs.slice(-30),
+                                payloads: (window.__igCapturedPayloads || []).slice(0, 100)
                             });
                         } catch (e) {
                             return '{}';
@@ -1123,7 +1255,11 @@ class WebViewInstagramBridge private constructor(
                     })();
                 """.trimIndent()
                 val rawThread = evalJsString(wv, readThreadJs, 3500L).orEmpty()
-                val tObj = runCatching { JSONObject(rawThread) }.getOrNull() ?: continue
+                val tObj = runCatching { JSONObject(rawThread) }.getOrNull() ?: return fallbackTid
+                val actualTid = tObj.optString("threadId").ifBlank { fallbackTid }.ifBlank { "web_$uname" }
+                if (actualTid.isNotBlank() && !actualTid.startsWith("web_")) {
+                    threadIdByUsername[uname] = actualTid
+                }
                 val urlList = mutableListOf<String>()
                 tObj.optJSONArray("urls")?.let { uArr ->
                     for (i in 0 until uArr.length()) {
@@ -1131,7 +1267,11 @@ class WebViewInstagramBridge private constructor(
                         if (u.isNotBlank()) urlList.add(u)
                     }
                 }
-                if (urlList.isNotEmpty()) sharedPostUrlsByThreadId[tid] = urlList
+                if (urlList.isNotEmpty()) {
+                    val existing = sharedPostUrlsByThreadId.getOrPut(actualTid) { mutableListOf() }.toMutableList()
+                    urlList.forEach { if (it !in existing) existing.add(it) }
+                    sharedPostUrlsByThreadId[actualTid] = existing
+                }
 
                 val msgList = mutableListOf<String>()
                 tObj.optJSONArray("msgs")?.let { mArr ->
@@ -1141,9 +1281,10 @@ class WebViewInstagramBridge private constructor(
                     }
                 }
                 if (msgList.isNotEmpty()) {
-                    threadMessagesByThreadId[tid] = msgList
+                    threadMessagesByThreadId[actualTid] = msgList
                     msgList.lastOrNull()?.let { latest ->
-                        latestByUsername[uname] = latest.take(120)
+                        latestByUsername[uname] = latest.take(140)
+                        if (latestOverall.isBlank()) latestOverall = "@$uname: ${latest.take(140)}"
                     }
                 }
                 tObj.optJSONArray("payloads")?.let { pArr ->
@@ -1152,12 +1293,62 @@ class WebViewInstagramBridge private constructor(
                         if (p.isNotBlank() && p !in allPayloads) allPayloads.add(p)
                     }
                 }
+                return actualTid
+            }
+
+            var inspectedCount = 0
+            for (uname in targetNamesLower.take(6)) {
+                val knownTid = threadIdByUsername[uname].orEmpty()
+                    .ifBlank { knownThreadIdsByUsername[uname].orEmpty() }
+                    .takeUnless { it.startsWith("web_") }.orEmpty()
+                if (knownTid.isNotBlank()) {
+                    val threadLoaded = navigateAndWait(wv, "https://www.instagram.com/direct/t/$knownTid/", 16000L)
+                    if (threadLoaded != null) {
+                        readCurrentlyOpenThread(uname, knownTid)
+                        inspectedCount++
+                    }
+                } else {
+                    // Click the conversation row directly inside inbox/requests if no <a href="/direct/t/..."> existed
+                    var clickedRow = false
+                    for (folderUrl in listOf("https://www.instagram.com/direct/inbox/", "https://www.instagram.com/direct/requests/")) {
+                        val loaded = navigateAndWait(wv, folderUrl, 16000L) ?: continue
+                        if (loaded.contains("accounts/login", ignoreCase = true)) continue
+                        kotlinx.coroutines.delay(1800L)
+                        dismissBlockingDialogs(wv)
+                        val clickRes = evalJsString(
+                            wv,
+                            """
+                            (function(){
+                                var uname = ${JSONObject.quote(uname)};
+                                var rows = document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="grid"] [role="button"], [role="list"] [role="button"]');
+                                for (var i = 0; i < rows.length; i++) {
+                                    var t = (rows[i].innerText || '').toLowerCase();
+                                    if (t.indexOf(uname) >= 0) {
+                                        rows[i].click();
+                                        return 'clicked';
+                                    }
+                                }
+                                return 'not_found';
+                            })();
+                            """.trimIndent(),
+                            2000L,
+                        ).orEmpty()
+                        if (clickRes == "clicked") {
+                            clickedRow = true
+                            break
+                        }
+                    }
+                    if (clickedRow) {
+                        readCurrentlyOpenThread(uname, "")
+                        inspectedCount++
+                    }
+                }
             }
 
             AppLogger.info(
                 "WebViewDM",
                 "اسکن وب دایرکت انجام شد",
-                "threads=${threadsToInspect.size} • previews=${latestByUsername.size} • urls=${sharedPostUrlsByThreadId.values.sumOf { it.size }}",
+                "threads=$inspectedCount • previews=${latestByUsername.size} • urls=${sharedPostUrlsByThreadId.values.sumOf { it.size }} • payloads=${allPayloads.size}",
             )
             WebViewDmScanResult(
                 capturedPayloads = allPayloads,

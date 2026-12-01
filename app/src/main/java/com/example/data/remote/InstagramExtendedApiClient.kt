@@ -693,49 +693,51 @@ class InstagramExtendedApiClient(
     ): DmSendResult = withContext(Dispatchers.IO) {
         AppLogger.info("DM", "تلاش برای ارسال پیام به دایرکت کاربر", "targetUserId=$targetUserId | @$targetUsername")
 
-        var existingThreadId = existingThreadHint.trim()
+        var existingThreadId = existingThreadHint.trim().takeUnless { it.startsWith("web_") }.orEmpty()
         if (existingThreadId.isBlank() && targetUserId.isNotBlank()) {
-            val lookupUrl = "https://www.instagram.com/api/v1/direct_v2/threads/get_by_participants/?recipient_users=" +
+            val lookupUrl = "https://i.instagram.com/api/v1/direct_v2/threads/get_by_participants/?recipient_users=" +
                 URLEncoder.encode("[$targetUserId]", "UTF-8")
             val existingResp = tryGetJson(lookupUrl, account, "DM")
             existingThreadId = optCleanString(existingResp?.optJSONObject("thread"), "thread_id")
         }
 
-        val endpoints = listOf(
-            "https://www.instagram.com/api/v1/direct_v2/threads/broadcast/text/" to true,
-            "https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/" to false,
-        )
         var lastCode = 0
         var lastErrMsg = ""
 
         if (targetUserId.isNotBlank() || existingThreadId.isNotBlank()) {
-            for ((endpoint, useWebView) in endpoints) {
-                val mutationToken = UUID.randomUUID().toString()
-                val offlineThreadingId = (System.currentTimeMillis() shl 22).toString()
-                val params = linkedMapOf(
-                    "action" to "send_item",
-                    "client_context" to mutationToken,
-                    "mutation_token" to mutationToken,
-                    "offline_threading_id" to offlineThreadingId,
-                    "is_shh_mode" to "0",
-                    "send_attribution" to "direct_thread",
-                    "text" to messageText,
-                )
-                if (existingThreadId.isNotBlank()) {
-                    params["thread_ids"] = "[\"$existingThreadId\"]"
-                } else {
-                    params["recipient_users"] = "[[$targetUserId]]"
-                }
+            val mutationToken = UUID.randomUUID().toString()
+            val offlineThreadingId = (System.currentTimeMillis() shl 22).toString()
+            val deviceUuid = UUID.randomUUID().toString()
+            val cleanUid = account.userId.trim()
+            val params = linkedMapOf(
+                "action" to "send_item",
+                "client_context" to mutationToken,
+                "mutation_token" to mutationToken,
+                "offline_threading_id" to offlineThreadingId,
+                "is_shh_mode" to "0",
+                "send_attribution" to "direct_thread",
+                "_uuid" to deviceUuid,
+                "device_id" to "android-${cleanUid.ifBlank { "1234567890abcdef" }.take(16)}",
+                "text" to messageText,
+            )
+            if (cleanUid.isNotBlank()) {
+                params["_uid"] = cleanUid
+            }
+            if (existingThreadId.isNotBlank()) {
+                params["thread_ids"] = "[\"$existingThreadId\"]"
+            } else {
+                params["recipient_users"] = "[[$targetUserId]]"
+            }
 
-                val res = tryPostForm(
-                    url = endpoint,
-                    formParams = params,
-                    account = account,
-                    referer = "https://www.instagram.com/direct/inbox/",
-                    tag = "DM",
-                    preferWebView = useWebView,
-                ) ?: continue
-
+            val res = tryPostForm(
+                url = "https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
+                formParams = params,
+                account = account,
+                referer = "https://www.instagram.com/direct/inbox/",
+                tag = "DM",
+                preferWebView = false,
+            )
+            if (res != null) {
                 val (code, body) = res
                 lastCode = code
                 if (code in 200..299) {
@@ -757,7 +759,7 @@ class InstagramExtendedApiClient(
             }
         }
 
-        // Fallback: open Instagram Direct in WebView UI and send message interactively
+        // Primary web session path: open Instagram Direct in Chromium WebView UI and send message interactively
         val bridge = coreClient.webViewBridge
         if (bridge != null && (targetUsername.isNotBlank() || existingThreadId.isNotBlank())) {
             val webUiRes = bridge.sendDmViaWebUi(
@@ -802,12 +804,10 @@ class InstagramExtendedApiClient(
     ): DmInboxScanResult = withContext(Dispatchers.IO) {
         AppLogger.info("DM", "اسکن صندوق دایرکت و درخواست‌های پیام @${account.username}")
         val primaryUrls = listOf(
-            "https://www.instagram.com/api/v1/direct_v2/inbox/?persistentBadging=true&folder=&limit=30&thread_message_limit=25",
-            "https://i.instagram.com/api/v1/direct_v2/inbox/?persistentBadging=true&folder=&limit=30&thread_message_limit=25",
+            "https://i.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=15&persistentBadging=true&limit=20&is_prefetching=false",
         )
         val pendingUrls = listOf(
-            "https://www.instagram.com/api/v1/direct_v2/pending_inbox/?persistentBadging=true&limit=25&thread_message_limit=20",
-            "https://i.instagram.com/api/v1/direct_v2/pending_inbox/?persistentBadging=true&limit=25&thread_message_limit=20",
+            "https://i.instagram.com/api/v1/direct_v2/pending_inbox/?visual_message_return_type=unseen&limit=20&thread_message_limit=15",
         )
         val diagnostics = mutableListOf<String>()
         val allThreads = mutableListOf<JSONObject>()
@@ -839,7 +839,7 @@ class InstagramExtendedApiClient(
         val sharedPosts = mutableListOf<DmSharedPostMessage>()
 
         fun extractFallbackPostUrlsFromItem(node: Any?, found: MutableList<ParsedInstagramUrl>, depth: Int = 0) {
-            if (node == null || depth > 12) return
+            if (node == null || depth > 14) return
             when (node) {
                 is String -> {
                     if (node.contains("instagram.com/", ignoreCase = true) || node.contains("instagr.am/", ignoreCase = true)) {
@@ -877,6 +877,8 @@ class InstagramExtendedApiClient(
 
         fun absorbThreadObject(thread: JSONObject) {
             val threadId = optCleanString(thread, "thread_id")
+                .ifBlank { optCleanString(thread, "thread_v2_id") }
+                .ifBlank { optCleanString(thread, "thread_fbid") }
             if (threadId.isBlank()) return
             val userMap = mutableMapOf<String, String>()
             val idsSet = threadUsersMap.getOrPut(threadId) { mutableSetOf() }
@@ -1035,17 +1037,52 @@ class InstagramExtendedApiClient(
             }
         }
 
+        fun walkCapturedPayloadForThreads(node: Any?, depth: Int = 0) {
+            if (node == null || depth > 16) return
+            when (node) {
+                is JSONObject -> {
+                    val hasTid = optCleanString(node, "thread_id").isNotBlank() ||
+                        optCleanString(node, "thread_v2_id").isNotBlank()
+                    if (hasTid && (node.has("items") || node.has("users"))) {
+                        absorbThreadObject(node)
+                    }
+                    node.optJSONArray("threads")?.let { arr ->
+                        for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(::absorbThreadObject)
+                    }
+                    node.optJSONObject("thread")?.let(::absorbThreadObject)
+                    val keys = node.keys()
+                    while (keys.hasNext()) {
+                        walkCapturedPayloadForThreads(node.opt(keys.next()), depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        walkCapturedPayloadForThreads(node.opt(i), depth + 1)
+                    }
+                }
+            }
+        }
+
         allThreads.forEach { absorbThreadObject(it) }
 
-        // WebView Direct UI fallback/enrichment when REST returned empty, failed, or missed posts in LightSpeed threads
+        val missingPartnerThreadOrPreview = knownPartners.any { p ->
+            val uname = p.username.lowercase()
+            val matchedTid = threadUsernamesMap.entries.firstOrNull { uname in it.value }?.key
+                ?: threadUsersMap.entries.firstOrNull { p.userId.isNotBlank() && p.userId in it.value }?.key
+                ?: p.threadId.takeUnless { it.startsWith("web_") }.orEmpty()
+            matchedTid.isBlank() || threadLatestMap[matchedTid] == null
+        }
+
+        // WebView Direct UI fallback/enrichment when REST returned empty, failed, or missed LightSpeed/E2EE threads
         val shouldRunWebUiFallback = (primaryJson == null && pendingJson == null) ||
             allThreads.isEmpty() ||
-            (knownPartners.isNotEmpty() && sharedPosts.isEmpty())
+            (knownPartners.isNotEmpty() && sharedPosts.isEmpty()) ||
+            missingPartnerThreadOrPreview
         val bridge = coreClient.webViewBridge
         if (shouldRunWebUiFallback && bridge != null) {
             val partnerNames = knownPartners.map { it.username.lowercase() }.distinct()
             val knownThreadsMap = knownPartners
-                .filter { it.threadId.isNotBlank() }
+                .filter { it.threadId.isNotBlank() && !it.threadId.startsWith("web_") }
                 .associate { it.username.lowercase() to it.threadId }
             val webScan = runCatching {
                 bridge.scanDmInboxViaWebUi(
@@ -1057,13 +1094,19 @@ class InstagramExtendedApiClient(
             }.getOrNull()
 
             if (webScan != null) {
+                val nowMs = System.currentTimeMillis()
+                val dmPayloadUrls = mutableListOf<ParsedInstagramUrl>()
                 webScan.capturedPayloads.forEach { rawPayload ->
                     val parsed = runCatching { JSONTokener(rawPayload).nextValue() }.getOrNull()
-                    if (parsed is JSONObject) {
-                        parsed.optJSONObject("inbox")?.optJSONArray("threads")?.let { arr ->
-                            for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(::absorbThreadObject)
+                    if (parsed != null) {
+                        walkCapturedPayloadForThreads(parsed)
+                        if (rawPayload.contains("direct", ignoreCase = true) ||
+                            rawPayload.contains("thread", ignoreCase = true) ||
+                            rawPayload.contains("xma", ignoreCase = true) ||
+                            rawPayload.contains("lightspeed", ignoreCase = true)
+                        ) {
+                            extractFallbackPostUrlsFromItem(parsed, dmPayloadUrls)
                         }
-                        parsed.optJSONObject("thread")?.let(::absorbThreadObject)
                     }
                 }
                 if (latestOverallMsg.isBlank() && webScan.latestInboxSnippet.isNotBlank()) {
@@ -1072,10 +1115,12 @@ class InstagramExtendedApiClient(
                 webScan.threadIdByUsername.forEach { (uname, tid) ->
                     threadUsernamesMap.getOrPut(tid) { mutableSetOf() }.add(uname)
                 }
-                val nowMs = System.currentTimeMillis()
                 webScan.latestSnippetByUsername.forEach { (uname, snippet) ->
-                    val tid = webScan.threadIdByUsername[uname] ?: knownThreadsMap[uname].orEmpty()
-                    if (tid.isNotBlank() && snippet.isNotBlank() && !threadLatestMap.containsKey(tid)) {
+                    val tid = webScan.threadIdByUsername[uname]
+                        ?: knownThreadsMap[uname]
+                        ?: "web_$uname"
+                    threadUsernamesMap.getOrPut(tid) { mutableSetOf() }.add(uname)
+                    if (snippet.isNotBlank() && !threadLatestMap.containsKey(tid)) {
                         threadLatestMap[tid] = snippet.take(140) to nowMs
                     }
                     if (latestOverallMsg.isBlank() && snippet.isNotBlank()) {
@@ -1083,6 +1128,12 @@ class InstagramExtendedApiClient(
                     }
                 }
                 webScan.threadMessagesByThreadId.forEach { (tid, msgs) ->
+                    if (tid.startsWith("web_")) {
+                        val inferredUname = tid.removePrefix("web_").lowercase()
+                        if (inferredUname.isNotBlank()) {
+                            threadUsernamesMap.getOrPut(tid) { mutableSetOf() }.add(inferredUname)
+                        }
+                    }
                     val list = textMap.getOrPut(tid) { mutableListOf() }
                     msgs.forEach { m -> if (m !in list) list.add(m) }
                     msgs.lastOrNull()?.takeIf { it.isNotBlank() }?.let { last ->
@@ -1092,8 +1143,11 @@ class InstagramExtendedApiClient(
                     }
                 }
                 webScan.sharedPostUrlsByThreadId.forEach { (tid, urls) ->
+                    val inferredUname = if (tid.startsWith("web_")) tid.removePrefix("web_").lowercase() else ""
                     val partner = knownPartners.firstOrNull {
-                        it.threadId == tid || webScan.threadIdByUsername[it.username.lowercase()] == tid
+                        it.threadId == tid ||
+                            webScan.threadIdByUsername[it.username.lowercase()] == tid ||
+                            (inferredUname.isNotBlank() && it.username.equals(inferredUname, ignoreCase = true))
                     }
                     urls.forEach { rawUrl ->
                         InstagramUrlParser.parsePostOrCommentUrl(rawUrl)?.let { parsed ->
@@ -1105,6 +1159,35 @@ class InstagramExtendedApiClient(
                                     senderUsername = partner?.username.orEmpty(),
                                     parsedUrl = parsed,
                                     textSnippet = rawUrl,
+                                    timestampMicros = nowMs * 1000L,
+                                ),
+                            )
+                        }
+                    }
+                }
+                // Fallback if LightSpeed GraphQL captured shared posts inside DM payloads without DOM anchors
+                if (sharedPosts.isEmpty() && dmPayloadUrls.isNotEmpty()) {
+                    val inspectedTid = webScan.sharedPostUrlsByThreadId.keys.firstOrNull()
+                        ?: webScan.threadMessagesByThreadId.keys.firstOrNull()
+                        ?: knownPartners.firstOrNull { it.isVerified }?.let { p ->
+                            webScan.threadIdByUsername[p.username.lowercase()] ?: p.threadId.ifBlank { "web_${p.username.lowercase()}" }
+                        }.orEmpty()
+                    if (inspectedTid.isNotBlank()) {
+                        val inferredUname = if (inspectedTid.startsWith("web_")) inspectedTid.removePrefix("web_").lowercase() else ""
+                        val partner = knownPartners.firstOrNull {
+                            it.threadId == inspectedTid ||
+                                webScan.threadIdByUsername[it.username.lowercase()] == inspectedTid ||
+                                (inferredUname.isNotBlank() && it.username.equals(inferredUname, ignoreCase = true))
+                        }
+                        dmPayloadUrls.distinctBy { it.shortcode }.forEach { parsed ->
+                            sharedPosts.add(
+                                DmSharedPostMessage(
+                                    dmItemId = "webgql_${inspectedTid}_${parsed.shortcode}",
+                                    threadId = inspectedTid,
+                                    senderUserId = partner?.userId.orEmpty(),
+                                    senderUsername = partner?.username.orEmpty(),
+                                    parsedUrl = parsed,
+                                    textSnippet = parsed.canonicalPostUrl,
                                     timestampMicros = nowMs * 1000L,
                                 ),
                             )
@@ -1256,8 +1339,11 @@ class InstagramExtendedApiClient(
                         node.has("id") ||
                         node.has("media_type") ||
                         node.has("display_url") ||
+                        node.has("display_uri") ||
                         node.has("image_versions2") ||
+                        node.has("video_versions") ||
                         node.has("caption") ||
+                        node.has("accessibility_caption") ||
                         node.has("taken_at") ||
                         node.has("taken_at_timestamp") ||
                         node.has("like_count") ||
@@ -1265,7 +1351,8 @@ class InstagramExtendedApiClient(
                         node.has("user") ||
                         node.has("owner") ||
                         node.has("thumbnail_src") ||
-                        node.has("carousel_media")
+                        node.has("carousel_media") ||
+                        node.has("__typename")
                     if (hasCode && hasMediaMarker) {
                         addMediaNode(node)
                     }
@@ -1282,9 +1369,11 @@ class InstagramExtendedApiClient(
             }
         }
 
-        // 0. Dedicated tags/search endpoints first to grab exact total media_count
+        // 0. Dedicated search endpoints first to grab exact total media_count
         val tagSearchUrls = listOf(
+            "https://www.instagram.com/api/v1/web/search/topsearch/?context=hashtag&query=$encodedTag",
             "https://www.instagram.com/api/v1/tags/search/?q=$encodedTag&count=20",
+            "https://www.instagram.com/api/v1/web/search/topsearch/?context=blended&query=$encodedHashQuery",
             "https://i.instagram.com/api/v1/tags/search/?q=$encodedTag&count=20",
         )
         for (sUrl in tagSearchUrls) {
@@ -1292,6 +1381,18 @@ class InstagramExtendedApiClient(
             val resultsArr = sJson.optJSONArray("results") ?: JSONArray()
             for (i in 0 until resultsArr.length()) {
                 val obj = resultsArr.optJSONObject(i) ?: continue
+                val name = optCleanString(obj, "name")
+                if (name.equals(cleanTag, ignoreCase = true) || (i == 0 && totalMediaCount == 0L)) {
+                    recordMediaCount(obj.optLong("media_count", 0L))
+                    val sub = optCleanString(obj, "search_result_subtitle")
+                        .ifBlank { optCleanString(obj, "formatted_media_count") }
+                    recordMediaCount(InstagramProfileTextParser.extractHashtagTotalCount(sub, cleanTag))
+                }
+            }
+            val hashtagsArr = sJson.optJSONArray("hashtags") ?: JSONArray()
+            for (i in 0 until hashtagsArr.length()) {
+                val holder = hashtagsArr.optJSONObject(i) ?: continue
+                val obj = holder.optJSONObject("hashtag") ?: holder
                 val name = optCleanString(obj, "name")
                 if (name.equals(cleanTag, ignoreCase = true) || (i == 0 && totalMediaCount == 0L)) {
                     recordMediaCount(obj.optLong("media_count", 0L))
@@ -1313,8 +1414,9 @@ class InstagramExtendedApiClient(
         val getUrls = listOf(
             "https://www.instagram.com/api/v1/tags/web_info/?tag_name=$encodedTag",
             "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedHashQuery&rank_token=$rankToken&search_surface=web_top_search",
+            "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedTag&rank_token=$rankToken&search_surface=web_top_search",
             "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedHashQuery",
-            "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?query=$encodedTag",
+            "https://www.instagram.com/api/v1/fbsearch/web/top_serp/?enable_metadata=true&query=$encodedTag",
             "https://www.instagram.com/api/v1/feed/tag/$encodedTag/",
             "https://i.instagram.com/api/v1/feed/tag/$encodedTag/",
             "https://i.instagram.com/api/v1/tags/$encodedTag/sections/",
@@ -1378,6 +1480,7 @@ class InstagramExtendedApiClient(
             val pageUrls = listOf(
                 "https://www.instagram.com/explore/tags/$encodedTag/",
                 "https://www.instagram.com/explore/search/keyword/?q=$encodedHashQuery",
+                "https://www.instagram.com/explore/search/keyword/?q=$encodedTag",
             )
             for (pageUrl in pageUrls) {
                 val snap = runCatching {

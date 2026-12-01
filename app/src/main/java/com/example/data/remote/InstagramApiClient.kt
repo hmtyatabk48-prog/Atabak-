@@ -59,6 +59,7 @@ class InstagramApiClient(appContext: Context? = null) {
 
     companion object {
         internal const val IG_APP_ID = "936619743392459"
+        internal const val ANDROID_IG_APP_ID = "567067343352427"
         internal const val IG_ASBD_ID = "129477"
         const val WEB_DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -1772,10 +1773,13 @@ class InstagramApiClient(appContext: Context? = null) {
                 .header("User-Agent", effectiveUa)
                 .header("Accept", "*/*")
                 .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
-                .header("X-IG-App-ID", IG_APP_ID)
+                .header("X-IG-App-ID", if (isSubdomainApi) ANDROID_IG_APP_ID else IG_APP_ID)
                 .header("X-IG-WWW-Claim", activeClaim)
                 .apply {
-                    if (!isSubdomainApi) {
+                    if (isSubdomainApi) {
+                        header("X-IG-Capabilities", "3brTv10=")
+                        header("X-IG-Connection-Type", "WIFI")
+                    } else {
                         header("Referer", "https://www.instagram.com/")
                         header("Origin", "https://www.instagram.com")
                         header("X-ASBD-ID", IG_ASBD_ID)
@@ -1851,7 +1855,7 @@ class InstagramApiClient(appContext: Context? = null) {
                 }
 
                 if (code == 400 || code == 404) {
-                    AppLogger.warn("HTTP", "پاسخ $code از OkHttp", shortUrl)
+                    AppLogger.warn("HTTP", "پاسخ $code از OkHttp", "$shortUrl -> ${body.take(180)}")
                     if (!isSubdomainApi && webViewBridge != null) {
                         webViewFallbackReason = "HTTP $code"
                         return@use null
@@ -2022,10 +2026,13 @@ class InstagramApiClient(appContext: Context? = null) {
             .header("User-Agent", effectiveUa)
             .header("Accept", "*/*")
             .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
-            .header("X-IG-App-ID", IG_APP_ID)
+            .header("X-IG-App-ID", if (isSubdomainApi) ANDROID_IG_APP_ID else IG_APP_ID)
             .header("X-IG-WWW-Claim", activeClaim)
             .apply {
-                if (!isSubdomainApi) {
+                if (isSubdomainApi) {
+                    header("X-IG-Capabilities", "3brTv10=")
+                    header("X-IG-Connection-Type", "WIFI")
+                } else {
                     header("Referer", referer)
                     header("Origin", "https://www.instagram.com")
                     header("X-ASBD-ID", IG_ASBD_ID)

@@ -412,7 +412,10 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                         ?.key
                     ?: partner.threadId
 
-                if (matchingThreadId.isNotBlank() && nextPartner.threadId != matchingThreadId) {
+                if (matchingThreadId.isNotBlank() &&
+                    (!matchingThreadId.startsWith("web_") || nextPartner.threadId.isBlank()) &&
+                    nextPartner.threadId != matchingThreadId
+                ) {
                     nextPartner = nextPartner.copy(threadId = matchingThreadId)
                 }
                 val latestThreadPair = inbox.threadLatestMessageByThreadId[matchingThreadId]
@@ -433,7 +436,10 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     if (codeMatched) {
                         nextPartner = nextPartner.copy(isVerified = true)
                         verifiedNow++
-                        sendApprovalConfirmationDm(nextPartner, account)
+                        val (_, approvalTid) = sendApprovalConfirmationDm(nextPartner, account)
+                        if (approvalTid.isNotBlank() && !approvalTid.startsWith("web_")) {
+                            nextPartner = nextPartner.copy(threadId = approvalTid)
+                        }
                         AppNotifier.notifyPartnerAutoVerified(
                             context = getApplication(),
                             username = nextPartner.username,
@@ -458,7 +464,12 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             inbox.sharedPosts.forEach { msg ->
                 val matchedPartner = verifiedById[msg.senderUserId]
                     ?: verifiedByUsername[msg.senderUsername.lowercase()]
-                    ?: verifiedByThread[msg.threadId]?.takeIf { msg.senderUserId != account.userId }
+                    ?: verifiedByThread[msg.threadId]
+                    ?: if (msg.threadId.startsWith("web_")) {
+                        verifiedByUsername[msg.threadId.removePrefix("web_").lowercase()]
+                    } else {
+                        null
+                    }
                 if (matchedPartner != null) {
                     val inserted = automationRepo.enqueuePostIgnoreDuplicate(
                         ExtractionQueueItem(

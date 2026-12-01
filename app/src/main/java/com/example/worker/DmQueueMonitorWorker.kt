@@ -109,7 +109,10 @@ class DmQueueMonitorWorker(
                             ?.key
                         ?: partner.threadId
 
-                    if (matchingThreadId.isNotBlank() && next.threadId != matchingThreadId) {
+                    if (matchingThreadId.isNotBlank() &&
+                        (!matchingThreadId.startsWith("web_") || next.threadId.isBlank()) &&
+                        next.threadId != matchingThreadId
+                    ) {
                         next = next.copy(threadId = matchingThreadId)
                     }
                     val latestPair = inbox.threadLatestMessageByThreadId[matchingThreadId]
@@ -128,13 +131,16 @@ class DmQueueMonitorWorker(
                         }
                         if (matched) {
                             next = next.copy(isVerified = true)
-                            extendedApi.sendDirectMessageToUser(
+                            val sendRes = extendedApi.sendDirectMessageToUser(
                                 targetUserId = next.userId,
                                 messageText = "✅ صفحه شما (@${next.username}) تأیید شد. از این پس هر پستی که در دایرکت ارسال کنید به صورت خودکار استخراج و به شما اطلاع داده می‌شود.",
                                 account = account,
                                 targetUsername = next.username,
                                 existingThreadHint = next.threadId,
                             )
+                            if (sendRes.threadId.isNotBlank() && !sendRes.threadId.startsWith("web_")) {
+                                next = next.copy(threadId = sendRes.threadId)
+                            }
                             AppNotifier.notifyPartnerAutoVerified(
                                 context = applicationContext,
                                 username = next.username,
@@ -156,7 +162,12 @@ class DmQueueMonitorWorker(
                 inbox.sharedPosts.forEach { msg ->
                     val matchedPartner = verifiedById[msg.senderUserId]
                         ?: verifiedByUsername[msg.senderUsername.lowercase()]
-                        ?: verifiedByThread[msg.threadId]?.takeIf { msg.senderUserId != account.userId }
+                        ?: verifiedByThread[msg.threadId]
+                        ?: if (msg.threadId.startsWith("web_")) {
+                            verifiedByUsername[msg.threadId.removePrefix("web_").lowercase()]
+                        } else {
+                            null
+                        }
                     if (matchedPartner != null) {
                         val inserted = automationRepo.enqueuePostIgnoreDuplicate(
                             ExtractionQueueItem(
