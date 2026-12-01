@@ -43,6 +43,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -72,6 +73,7 @@ fun ProfileLookupScreen(
     state: ProfileLookupUiState,
     onQueryChange: (String) -> Unit,
     onSubmit: (String?) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -179,12 +181,16 @@ fun ProfileLookupScreen(
                                     .fillMaxWidth()
                                     .padding(top = 10.dp),
                             ) {
-                                Text(
-                                    text = state.error.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(12.dp),
-                                )
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = state.error.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                    TextButton(onClick = onOpenLogs) {
+                                        Text("مشاهده لاگر (دلیل دقیق خطا)")
+                                    }
+                                }
                             }
                         }
 

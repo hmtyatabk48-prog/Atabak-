@@ -73,6 +73,7 @@ import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.WebViewUserHint
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
+import com.example.util.AppLogger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -170,7 +171,14 @@ fun InstagramAuthScreen(
                 val cookieHeader = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
                 val csrfToken = cookies["csrftoken"].orEmpty()
                 val dsUserId = cookies["ds_user_id"].orEmpty()
-                val activeUa = if (desktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
+                val activeUa = webViewRef?.settings?.userAgentString?.takeIf { it.isNotBlank() }
+                    ?: if (desktopMode) DESKTOP_CHROME_UA else MOBILE_CHROME_UA
+
+                AppLogger.info(
+                    "Auth",
+                    "کوکی‌های ورود WebView دریافت شد",
+                    "keys=${cookies.keys.joinToString(",")}, hasUserHint=${domProbe?.userHint != null}, hasClaim=${!domProbe?.userHint?.wwwClaim.isNullOrBlank()}",
+                )
 
                 onCookiesCaptured(
                     cookieHeader,
@@ -516,7 +524,10 @@ private suspend fun probeWebViewSessionState(webView: WebView): WebViewProbeResu
     val script = """
         (function() {
             try {
-                var out = { cookie: document.cookie || '', username: '', userId: '', fullName: '', pic: '' };
+                var out = { cookie: document.cookie || '', username: '', userId: '', fullName: '', pic: '', wwwClaim: '' };
+                try {
+                    out.wwwClaim = window.localStorage.getItem('www-claim-v2') || window.sessionStorage.getItem('www-claim-v2') || '';
+                } catch (_ignored) {}
                 var html = document.documentElement ? document.documentElement.innerHTML : '';
                 var viewerMatch = html.match(/"viewerId":"(\d+)"/) || html.match(/"actorID":"(\d+)"/);
                 if (viewerMatch) out.userId = viewerMatch[1];
@@ -548,12 +559,14 @@ private suspend fun probeWebViewSessionState(webView: WebView): WebViewProbeResu
                     val userId = json.optString("userId")
                     val fullName = json.optString("fullName")
                     val pic = json.optString("pic")
-                    val hint = if (username.isNotBlank() || userId.isNotBlank()) {
+                    val wwwClaim = json.optString("wwwClaim")
+                    val hint = if (username.isNotBlank() || userId.isNotBlank() || wwwClaim.isNotBlank()) {
                         WebViewUserHint(
                             userId = userId,
                             username = username,
                             fullName = fullName,
                             profilePicUrl = pic,
+                            wwwClaim = wwwClaim,
                         )
                     } else {
                         null

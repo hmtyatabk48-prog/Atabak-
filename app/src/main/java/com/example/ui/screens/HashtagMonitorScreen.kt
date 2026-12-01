@@ -118,6 +118,7 @@ fun HashtagMonitorScreen(
     onTelegramEnabledChange: (Boolean) -> Unit,
     onSaveAndTestTelegram: (Boolean) -> Unit,
     onInspectOwner: (String) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -270,12 +271,16 @@ fun HashtagMonitorScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = state.error.orEmpty(),
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        modifier = Modifier.padding(12.dp),
-                                    )
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Text(
+                                            text = state.error.orEmpty(),
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                        TextButton(onClick = onOpenLogs) {
+                                            Text("مشاهده لاگر (دلیل دقیق خطا)")
+                                        }
+                                    }
                                 }
                             }
 

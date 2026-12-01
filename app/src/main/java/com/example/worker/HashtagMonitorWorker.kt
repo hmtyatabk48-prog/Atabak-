@@ -18,6 +18,7 @@ import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.InstagramExtendedApiClient
 import com.example.data.remote.InstagramSessionExpiredException
 import com.example.domain.model.HashtagPost
+import com.example.util.AppLogger
 import com.example.util.PersianDateFormatter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -79,8 +80,9 @@ class HashtagMonitorWorker(
 
         val account = sessionRepo.accountFlow.first() ?: return Result.success()
         val telegramConfig = automationRepo.getTelegramConfig()
-        val coreApi = InstagramApiClient()
+        val coreApi = InstagramApiClient(applicationContext)
         val extendedApi = InstagramExtendedApiClient(coreApi)
+        AppLogger.info("Worker", "اجرای پایش زمان‌بندی‌شده هشتگ‌ها (${activeTags.size} هشتگ)")
 
         for ((idx, tag) in activeTags.withIndex()) {
             try {
@@ -110,9 +112,11 @@ class HashtagMonitorWorker(
                         delay(1100L)
                     }
                 }
-            } catch (_: InstagramSessionExpiredException) {
+            } catch (e: InstagramSessionExpiredException) {
+                AppLogger.error("Worker", "توقف پایش هشتگ به دلیل انقضای نشست", e.message.orEmpty())
                 return Result.success()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppLogger.warn("Worker", "خطای موقت در پایش #${tag.tagName}", e.message.orEmpty())
                 // Retry gracefully on transient errors
                 if (runAttemptCount < 2) return Result.retry()
             }

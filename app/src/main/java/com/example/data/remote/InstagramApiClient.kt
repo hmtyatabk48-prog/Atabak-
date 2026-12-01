@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import android.content.Context
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
@@ -9,6 +10,7 @@ import com.example.domain.model.InstagramAccount
 import com.example.domain.model.ParsedInstagramUrl
 import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
+import com.example.util.AppLogger
 import com.example.util.InstagramUrlParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -24,11 +26,13 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 class InstagramSessionExpiredException(message: String) : Exception(message)
 open class InstagramApiException(message: String) : Exception(message)
+class InstagramEndpointBlockedException(val httpCode: Int, message: String) : InstagramApiException(message)
 class InstagramRateLimitException(message: String) : InstagramApiException(message)
 
 data class WebViewUserHint(
@@ -36,9 +40,15 @@ data class WebViewUserHint(
     val username: String = "",
     val fullName: String = "",
     val profilePicUrl: String = "",
+    val wwwClaim: String = "",
 )
 
-class InstagramApiClient {
+class InstagramApiClient(appContext: Context? = null) {
+
+    private val webViewBridge: WebViewInstagramBridge? =
+        appContext?.let { WebViewInstagramBridge.getInstance(it) }
+
+    private val sessionClaims = ConcurrentHashMap<String, String>()
 
     internal val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -53,6 +63,34 @@ class InstagramApiClient {
         const val WEB_DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        const val MOBILE_APP_USER_AGENT =
+            "Instagram 317.0.0.34.109 Android (33/13; 420dpi; 1080x2400; " +
+                "Google/google; Pixel 7; panther; gs201; en_US; 567236401)"
+    }
+
+    private fun claimKey(cookieHeader: String): String {
+        val sid = extractCookieValue(cookieHeader, "sessionid")
+        return sid.take(24).ifBlank { "default" }
+    }
+
+    internal fun effectiveClaim(cookieHeader: String, explicitClaim: String): String {
+        val cached = sessionClaims[claimKey(cookieHeader)].orEmpty()
+        return when {
+            cached.isNotBlank() && cached != "0" -> cached
+            explicitClaim.isNotBlank() && explicitClaim != "0" -> explicitClaim
+            else -> "0"
+        }
+    }
+
+    private fun recordClaim(cookieHeader: String, claim: String?) {
+        val clean = claim?.trim().orEmpty()
+        if (clean.isNotBlank() && clean != "0") {
+            sessionClaims[claimKey(cookieHeader)] = clean
+        }
+    }
+
+    private fun shortUrlForLog(url: String): String {
+        return url.removePrefix("https://").take(110)
     }
 
     internal suspend fun antiBanPause(minMs: Long = 350L, maxMs: Long = 700L, pageCount: Int = 0) {
@@ -64,11 +102,13 @@ class InstagramApiClient {
     }
 
     suspend fun refreshAccountSession(account: InstagramAccount): InstagramAccount = withContext(Dispatchers.IO) {
+        AppLogger.info("Auth", "شروع بروزرسانی خودکار نشست @${account.username}")
         var workingCookie = account.sessionCookie
         var workingCsrf = account.csrfToken
+        val ua = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
 
         val homeInfo = runCatching {
-            fetchHomeViewerInfo(cookieHeader = workingCookie, userAgent = WEB_DESKTOP_USER_AGENT)
+            fetchHomeViewerInfo(cookieHeader = workingCookie, userAgent = ua)
         }.getOrNull()
         if (homeInfo != null) {
             homeInfo.capturedCookies.forEach { (k, v) ->
@@ -85,12 +125,13 @@ class InstagramApiClient {
             username = account.username,
             fullName = account.fullName,
             profilePicUrl = account.profilePicUrl,
+            wwwClaim = account.wwwClaim,
         )
         verifySession(
             cookieHeader = workingCookie,
             csrfToken = workingCsrf,
             dsUserId = account.userId,
-            userAgent = WEB_DESKTOP_USER_AGENT,
+            userAgent = ua,
             webViewHint = hint,
         )
     }
@@ -145,6 +186,8 @@ class InstagramApiClient {
         }
 
         val effectiveUa = userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
+        var effectiveClaim = webViewHint?.wwwClaim?.takeIf { it.isNotBlank() } ?: "0"
+        recordClaim(workingCookie, effectiveClaim)
         var firstMeaningfulError: Throwable? = null
 
         fun recordError(err: Throwable) {
@@ -166,6 +209,10 @@ class InstagramApiClient {
             if (!resp.capturedCsrf.isNullOrBlank()) {
                 cleanCsrf = resp.capturedCsrf
                 workingCookie = upsertCookie(workingCookie, "csrftoken", cleanCsrf)
+            }
+            if (!resp.capturedWwwClaim.isNullOrBlank() && resp.capturedWwwClaim != "0") {
+                effectiveClaim = resp.capturedWwwClaim
+                recordClaim(workingCookie, effectiveClaim)
             }
         }
 
@@ -314,6 +361,11 @@ class InstagramApiClient {
 
         if (resolvedUsername.isBlank()) {
             val err = firstMeaningfulError
+            AppLogger.error(
+                "Auth",
+                "تأیید حساب اینستاگرام ناموفق بود",
+                err?.message ?: "نام کاربری استخراج نشد",
+            )
             if (err is InstagramSessionExpiredException || err is InstagramApiException) {
                 throw err
             }
@@ -327,6 +379,13 @@ class InstagramApiClient {
             workingCookie = upsertCookie(workingCookie, "ds_user_id", finalUserId)
         }
 
+        val resolvedClaim = effectiveClaim(workingCookie, effectiveClaim)
+        AppLogger.success(
+            "Auth",
+            "حساب @$resolvedUsername تأیید و ذخیره شد",
+            "userId=${finalUserId.ifBlank { resolvedUsername }}, hasClaim=${resolvedClaim != "0"}",
+        )
+
         InstagramAccount(
             userId = finalUserId.ifBlank { resolvedUsername },
             username = resolvedUsername,
@@ -335,6 +394,8 @@ class InstagramApiClient {
             sessionCookie = workingCookie,
             csrfToken = cleanCsrf,
             connectedAtMillis = System.currentTimeMillis(),
+            userAgent = effectiveUa,
+            wwwClaim = resolvedClaim,
         )
     }
 
@@ -343,34 +404,43 @@ class InstagramApiClient {
         account: InstagramAccount,
     ): PostMetadata = withContext(Dispatchers.IO) {
         val candidateId = parsedUrl.mediaId
-        val infoUrl = "https://www.instagram.com/api/v1/media/$candidateId/info/"
-        val infoResponse = try {
-            executeJsonGet(infoUrl, account.sessionCookie, account.csrfToken)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: InstagramSessionExpiredException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
+        val infoUrls = listOf(
+            "https://www.instagram.com/api/v1/media/$candidateId/info/",
+            "https://i.instagram.com/api/v1/media/$candidateId/info/",
+        )
+        for (infoUrl in infoUrls) {
+            val infoResponse = try {
+                executeJsonGet(infoUrl, account)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InstagramSessionExpiredException) {
+                if (!isSessionActuallyValid(account)) throw e
+                null
+            } catch (e: Exception) {
+                AppLogger.warn("PostMeta", "خطا در دریافت متادیتا از ${shortUrlForLog(infoUrl)}", e.message.orEmpty())
+                null
+            }
 
-        val items = infoResponse?.optJSONArray("items")
-        if (items != null && items.length() > 0) {
-            val mediaObj = items.optJSONObject(0)
-            if (mediaObj != null) {
-                return@withContext parseMediaInfoObject(mediaObj, parsedUrl)
+            val items = infoResponse?.optJSONArray("items")
+            if (items != null && items.length() > 0) {
+                val mediaObj = items.optJSONObject(0)
+                if (mediaObj != null) {
+                    return@withContext parseMediaInfoObject(mediaObj, parsedUrl)
+                }
             }
         }
 
         val postJsonUrl =
             "https://www.instagram.com/${parsedUrl.postType}/${parsedUrl.shortcode}/?__a=1&__d=dis"
         val postJson = try {
-            executeJsonGet(postJsonUrl, account.sessionCookie, account.csrfToken)
+            executeJsonGet(postJsonUrl, account)
         } catch (e: CancellationException) {
             throw e
         } catch (e: InstagramSessionExpiredException) {
-            throw e
-        } catch (_: Exception) {
+            if (!isSessionActuallyValid(account)) throw e
+            null
+        } catch (e: Exception) {
+            AppLogger.warn("PostMeta", "خطا در دریافت متادیتا از __a=1", e.message.orEmpty())
             null
         }
 
@@ -385,6 +455,39 @@ class InstagramApiClient {
         val gql = postJson?.optJSONObject("graphql")?.optJSONObject("shortcode_media")
         if (gql != null) {
             return@withContext parseGraphqlMediaObject(gql, parsedUrl)
+        }
+
+        // HTML / WebView snapshot fallback for post metadata
+        val snap = runCatching {
+            fetchHtmlSnapshotWithFallback(parsedUrl.canonicalPostUrl, account)
+        }.getOrNull()
+        if (snap != null) {
+            for (raw in snap.jsonScripts) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+                val mediaNode = findMediaObjectByShortcode(obj, parsedUrl.shortcode)
+                if (mediaNode != null) {
+                    return@withContext parseMediaInfoObject(mediaNode, parsedUrl)
+                }
+            }
+            if (snap.ogDescription.isNotBlank() || snap.ogImage.isNotBlank()) {
+                return@withContext PostMetadata(
+                    mediaId = candidateId,
+                    shortcode = parsedUrl.shortcode,
+                    postType = parsedUrl.postType,
+                    postUrl = parsedUrl.canonicalPostUrl,
+                    ownerUserId = "",
+                    ownerUsername = "",
+                    ownerFullName = "",
+                    ownerAvatarUrl = "",
+                    ownerIsVerified = false,
+                    caption = snap.ogDescription.take(300),
+                    thumbnailUrl = snap.ogImage,
+                    takenAtUtc = 0L,
+                    likeCount = 0,
+                    commentCount = 0,
+                    viewOrPlayCount = 0,
+                )
+            }
         }
 
         PostMetadata(
@@ -404,6 +507,30 @@ class InstagramApiClient {
             commentCount = 0,
             viewOrPlayCount = 0,
         )
+    }
+
+    private fun findMediaObjectByShortcode(node: Any?, targetCode: String, depth: Int = 0): JSONObject? {
+        if (node == null || depth > 24) return null
+        when (node) {
+            is JSONObject -> {
+                val c = node.optString("code").ifBlank { node.optString("shortcode") }
+                if (c.equals(targetCode, ignoreCase = true) &&
+                    (node.has("pk") || node.has("id") || node.has("caption") || node.has("user") || node.has("owner"))
+                ) {
+                    return node
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findMediaObjectByShortcode(node.opt(keys.next()), targetCode, depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findMediaObjectByShortcode(node.opt(i), targetCode, depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     internal fun parseMediaInfoObject(
@@ -530,6 +657,10 @@ class InstagramApiClient {
             )
         }
 
+        AppLogger.info(
+            "Extract",
+            "شروع استخراج ${extractionType.titleFa} برای /${parsedUrl.postType}/${parsedUrl.shortcode}",
+        )
         emitProgress("بررسی پست در اینستاگرام", "در حال دریافت مشخصات پست ${parsedUrl.shortcode}…")
         val postMeta = fetchPostMetadata(parsedUrl, account)
         val resolvedMediaId = postMeta.mediaId.ifBlank { parsedUrl.mediaId }
@@ -542,13 +673,44 @@ class InstagramApiClient {
             var likePages = 0
             do {
                 currentCoroutineContext().ensureActive()
-                val url = buildString {
-                    append("https://www.instagram.com/api/v1/media/$resolvedMediaId/likers/")
-                    if (!maxId.isNullOrBlank()) {
-                        append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
+                var json: JSONObject? = null
+                var lastErr: Exception? = null
+                for (host in listOf("www.instagram.com", "i.instagram.com")) {
+                    val url = buildString {
+                        append("https://$host/api/v1/media/$resolvedMediaId/likers/")
+                        if (!maxId.isNullOrBlank()) {
+                            append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
+                        }
                     }
+                    json = try {
+                        executeJsonGet(url, account)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: InstagramRateLimitException) {
+                        throw e
+                    } catch (e: InstagramEndpointBlockedException) {
+                        lastErr = e
+                        null
+                    } catch (e: InstagramSessionExpiredException) {
+                        lastErr = e
+                        null
+                    } catch (e: Exception) {
+                        lastErr = e
+                        null
+                    }
+                    if (json != null) break
                 }
-                val json = executeJsonGet(url, account.sessionCookie, account.csrfToken)
+                if (json == null) {
+                    val err = lastErr
+                    if (err is InstagramSessionExpiredException && !isSessionActuallyValid(account)) {
+                        throw err
+                    }
+                    AppLogger.warn("Extract", "توقف بخش لایک‌های پست", err?.message ?: "پاسخی دریافت نشد")
+                    if (records.isEmpty() && extractionType == ExtractionType.POST_LIKES_ONLY && err != null) {
+                        throw err
+                    }
+                    break
+                }
                 pagesCompleted++
                 likePages++
 
@@ -618,15 +780,46 @@ class InstagramApiClient {
 
             do {
                 currentCoroutineContext().ensureActive()
-                val url = buildString {
-                    append("https://www.instagram.com/api/v1/media/$resolvedMediaId/comments/")
-                    append("?can_support_threading=true&permalink_enabled=false")
-                    if (nextCursorParam != null) {
-                        append("&${nextCursorParam.first}=")
-                            .append(URLEncoder.encode(nextCursorParam.second, "UTF-8"))
+                var json: JSONObject? = null
+                var lastErr: Exception? = null
+                for (host in listOf("www.instagram.com", "i.instagram.com")) {
+                    val url = buildString {
+                        append("https://$host/api/v1/media/$resolvedMediaId/comments/")
+                        append("?can_support_threading=true&permalink_enabled=false")
+                        if (nextCursorParam != null) {
+                            append("&${nextCursorParam.first}=")
+                                .append(URLEncoder.encode(nextCursorParam.second, "UTF-8"))
+                        }
                     }
+                    json = try {
+                        executeJsonGet(url, account)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: InstagramRateLimitException) {
+                        throw e
+                    } catch (e: InstagramEndpointBlockedException) {
+                        lastErr = e
+                        null
+                    } catch (e: InstagramSessionExpiredException) {
+                        lastErr = e
+                        null
+                    } catch (e: Exception) {
+                        lastErr = e
+                        null
+                    }
+                    if (json != null) break
                 }
-                val json = executeJsonGet(url, account.sessionCookie, account.csrfToken)
+                if (json == null) {
+                    val err = lastErr
+                    if (err is InstagramSessionExpiredException && !isSessionActuallyValid(account)) {
+                        throw err
+                    }
+                    AppLogger.warn("Extract", "توقف دریافت صفحه ${pageIndex + 1} کامنت‌ها", err?.message ?: "بدون پاسخ")
+                    if (pageIndex == 0 && records.isEmpty() && err != null) {
+                        throw err
+                    }
+                    break
+                }
                 pagesCompleted++
                 pageIndex++
 
@@ -749,14 +942,13 @@ class InstagramApiClient {
                             }
                         }
                         val childJson = try {
-                            executeJsonGet(childUrl, account.sessionCookie, account.csrfToken)
+                            executeJsonGet(childUrl, account)
                         } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: InstagramSessionExpiredException) {
                             throw e
                         } catch (e: InstagramRateLimitException) {
                             throw e
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            AppLogger.warn("Extract", "خطا در پاسخ‌های کامنت $parentId", e.message.orEmpty())
                             null
                         } ?: break
                         pagesCompleted++
@@ -807,7 +999,13 @@ class InstagramApiClient {
         if (extractionType.includesCommentLikes && commentTargetsForLikes.isNotEmpty()) {
             val sortedTargets = commentTargetsForLikes.sortedByDescending { it.likeCount }
             val totalTargets = sortedTargets.size
-            sortedTargets.forEachIndexed { idx, targetComment ->
+            AppLogger.info(
+                "Extract",
+                "شروع استخراج لایک کامنت‌ها برای $totalTargets کامنت دارای لایک",
+            )
+            var rateLimitHitDuringCommentLikes = false
+            for ((idx, targetComment) in sortedTargets.withIndex()) {
+                if (rateLimitHitDuringCommentLikes) break
                 currentCoroutineContext().ensureActive()
                 emitProgress(
                     "در حال استخراج لایک‌های کامنت",
@@ -830,20 +1028,27 @@ class InstagramApiClient {
                             }
                         }
                         likersJson = try {
-                            executeJsonGet(likersUrl, account.sessionCookie, account.csrfToken)
+                            executeJsonGet(likersUrl, account)
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (e: InstagramSessionExpiredException) {
-                            throw e
                         } catch (e: InstagramRateLimitException) {
-                            throw e
-                        } catch (_: Exception) {
+                            AppLogger.warn("CommentLikes", "محدودیت سرعت در لایک کامنت‌ها؛ نتایج قبلی حفظ شد", e.message.orEmpty())
+                            rateLimitHitDuringCommentLikes = true
+                            null
+                        } catch (e: Exception) {
+                            AppLogger.warn(
+                                "CommentLikes",
+                                "تلاش ناموفق $host برای لایک کامنت ${targetComment.itemId}",
+                                e.message.orEmpty(),
+                            )
                             null
                         }
+                        if (rateLimitHitDuringCommentLikes) break
                         if (likersJson != null && (likersJson.optJSONArray("users")?.length() ?: 0) > 0) {
                             break
                         }
                     }
+                    if (rateLimitHitDuringCommentLikes) break
 
                     // GraphQL fallback on page 1 if REST likers endpoints returned empty despite likeCount > 0
                     if ((likersJson == null || (likersJson.optJSONArray("users")?.length() ?: 0) == 0) &&
@@ -856,7 +1061,7 @@ class InstagramApiClient {
                         val gqlUrl = "https://www.instagram.com/graphql/query/?query_hash=5f0b1f6281e72053cbc07909c8d154ae&variables=" +
                             URLEncoder.encode(vars, "UTF-8")
                         val gqlResp = runCatching {
-                            executeJsonGet(gqlUrl, account.sessionCookie, account.csrfToken)
+                            executeJsonGet(gqlUrl, account)
                         }.getOrNull()
                         val edges = gqlResp?.optJSONObject("data")
                             ?.optJSONObject("comment")
@@ -926,7 +1131,19 @@ class InstagramApiClient {
                     antiBanPause(120L, 240L, pagesCompleted)
                 }
             }
+            if (rateLimitHitDuringCommentLikes && records.isEmpty()) {
+                throw InstagramRateLimitException(
+                    "محدودیت سرعت اینستاگرام در دریافت لایک کامنت‌ها اعمال شد. چند دقیقه بعد تلاش کنید.",
+                )
+            }
+        } else if (extractionType.includesCommentLikes) {
+            AppLogger.info("CommentLikes", "کامنتی با لایک بیشتر از ۰ در این پست یافت نشد یا محدود شده است")
         }
+
+        AppLogger.success(
+            "Extract",
+            "استخراج تکمیل شد: $commentCount کامنت، $replyCount پاسخ، $postLikeCount لایک پست، $commentLikeCount لایک کامنت",
+        )
 
         val ordered = orderWithNestedReplies(records)
         val actualComments = ordered.count { it.kind == ExtractedItemKind.COMMENT }
@@ -963,7 +1180,7 @@ class InstagramApiClient {
             "https://www.instagram.com/api/v1/media/$mediaId/comments/" +
                 "?can_support_threading=true&permalink_enabled=false&target_comment_id=$targetCommentId"
 
-        val firstJson = executeJsonGet(targetedUrl, account.sessionCookie, account.csrfToken)
+        val firstJson = executeJsonGet(targetedUrl, account)
         findCommentInResponse(
             json = firstJson,
             targetCommentId = targetCommentId,
@@ -984,7 +1201,7 @@ class InstagramApiClient {
                 "https://www.instagram.com/api/v1/media/$mediaId/comments/" +
                     "?can_support_threading=true&permalink_enabled=false&${cursorParam.first}=" +
                     URLEncoder.encode(cursorParam.second, "UTF-8")
-            val json = executeJsonGet(nextUrl, account.sessionCookie, account.csrfToken)
+            val json = executeJsonGet(nextUrl, account)
             findCommentInResponse(
                 json = json,
                 targetCommentId = targetCommentId,
@@ -1093,7 +1310,7 @@ class InstagramApiClient {
                 }
             }
             val json = runCatching {
-                executeJsonGet(url, account.sessionCookie, account.csrfToken)
+                executeJsonGet(url, account)
             }.getOrNull() ?: break
             val children = json.optJSONArray("child_comments") ?: JSONArray()
             for (k in 0 until children.length()) {
@@ -1181,6 +1398,7 @@ class InstagramApiClient {
         val json: JSONObject,
         val capturedCsrf: String?,
         val capturedCookies: Map<String, String> = emptyMap(),
+        val capturedWwwClaim: String? = null,
     )
 
     private data class HtmlViewerSession(
@@ -1284,6 +1502,104 @@ class InstagramApiClient {
         }.getOrDefault(input)
     }
 
+    suspend fun isSessionActuallyValid(account: InstagramAccount): Boolean = withContext(Dispatchers.IO) {
+        val checkUrl = "https://www.instagram.com/api/v1/accounts/current_user/?edit=true"
+        val viaApi = runCatching {
+            val resp = executeJsonGetWithCookies(
+                url = checkUrl,
+                cookieHeader = account.sessionCookie,
+                csrfToken = account.csrfToken,
+                userAgent = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT },
+                wwwClaim = account.wwwClaim.ifBlank { "0" },
+            )
+            resp.json.has("user")
+        }.getOrNull()
+        if (viaApi == true) {
+            AppLogger.info("Auth", "بررسی سلامت نشست: سشن @${account.username} همچنان فعال است")
+            return@withContext true
+        }
+
+        val snap = runCatching {
+            fetchHtmlSnapshotWithFallback("https://www.instagram.com/accounts/edit/", account)
+        }.getOrNull()
+        if (snap != null) {
+            val onLoginWall = snap.finalUrl.contains("accounts/login", ignoreCase = true)
+            val hasViewer = snap.viewerId.isNotBlank() || snap.viewerUsername.isNotBlank()
+            val valid = !onLoginWall && (hasViewer || snap.jsonScripts.isNotEmpty())
+            AppLogger.info(
+                "Auth",
+                if (valid) "نشست @${account.username} فعال تشخیص داده شد" else "نشست @${account.username} منقضی شده است",
+                "finalUrl=${snap.finalUrl}, viewerId=${snap.viewerId}",
+            )
+            return@withContext valid
+        }
+        false
+    }
+
+    internal suspend fun fetchHtmlSnapshotWithFallback(
+        url: String,
+        account: InstagramAccount,
+    ): WebViewHtmlSnapshot? {
+        if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) return null
+        val ua = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
+        val shortUrl = shortUrlForLog(url)
+
+        val (code, html) = runCatching {
+            executeTextGet(url, account.sessionCookie, ua)
+        }.getOrDefault(0 to "")
+
+        if (code in 200..299 && html.isNotBlank() && !html.contains("accounts/login", ignoreCase = true)) {
+            val parsed = parseHtmlToSnapshot(url, html)
+            if (parsed.jsonScripts.isNotEmpty() || parsed.ogTitle.isNotBlank() || parsed.ogDescription.isNotBlank()) {
+                return parsed
+            }
+        } else {
+            AppLogger.warn("HTML", "دریافت HTML با OkHttp ناکافی بود (کد $code)؛ انتقال به WebView", shortUrl)
+        }
+
+        val bridge = webViewBridge ?: return null
+        return bridge.loadHtmlPage(url, account.sessionCookie, ua)
+    }
+
+    private fun parseHtmlToSnapshot(url: String, html: String): WebViewHtmlSnapshot {
+        val scripts = mutableListOf<String>()
+        val scriptRegex = Regex(
+            "<script[^>]*type=[\"']application/json[\"'][^>]*>(.*?)</script>",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        )
+        scriptRegex.findAll(html).forEach { match ->
+            val raw = match.groupValues.getOrNull(1).orEmpty()
+            if (raw.length > 20) scripts.add(raw)
+        }
+        fun metaVal(attr: String, key: String): String {
+            return Regex("<meta\\s+[^>]*$attr=[\"']$key[\"'][^>]*content=[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?: Regex("<meta\\s+[^>]*content=[\"']([^\"']*)[\"'][^>]*$attr=[\"']$key[\"']", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)
+                ?: ""
+        }
+        val title = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .find(html)?.groupValues?.getOrNull(1).orEmpty().trim()
+        val viewerId = Regex("\"(?:viewerId|actorID)\"\\s*:\\s*\"(\\d+)\"")
+            .find(html)?.groupValues?.getOrNull(1).orEmpty()
+        val viewerBlock = Regex("PolarisViewer.{0,800}", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.value ?: ""
+        val viewerUsername = Regex("\"username\"\\s*:\\s*\"([A-Za-z0-9._]+)\"")
+            .find(viewerBlock)?.groupValues?.getOrNull(1).orEmpty()
+
+        return WebViewHtmlSnapshot(
+            finalUrl = url,
+            title = title,
+            ogTitle = metaVal("property", "og:title"),
+            ogDescription = metaVal("property", "og:description"),
+            description = metaVal("name", "description"),
+            ogImage = metaVal("property", "og:image"),
+            viewerId = viewerId,
+            viewerUsername = viewerUsername,
+            jsonScripts = scripts,
+        )
+    }
+
     internal suspend fun executeTextGet(
         url: String,
         cookieHeader: String,
@@ -1311,6 +1627,7 @@ class InstagramApiClient {
         val resp = try {
             client.newCall(request).execute()
         } catch (e: IOException) {
+            AppLogger.warn("HTTP", "خطای شبکه در دریافت صفحه", "${shortUrlForLog(url)}: ${e.localizedMessage}")
             throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
         }
         return resp.use { it.code to (it.body?.string().orEmpty()) }
@@ -1318,21 +1635,116 @@ class InstagramApiClient {
 
     internal suspend fun executeJsonGet(
         url: String,
+        account: InstagramAccount,
+    ): JSONObject = executeJsonGetWithCookies(
+        url = url,
+        cookieHeader = account.sessionCookie,
+        csrfToken = account.csrfToken,
+        userAgent = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT },
+        wwwClaim = account.wwwClaim.ifBlank { "0" },
+    ).json
+
+    internal suspend fun executeJsonGet(
+        url: String,
         cookieHeader: String,
         csrfToken: String,
-    ): JSONObject = executeJsonGetWithCookies(url, cookieHeader, csrfToken).json
+        userAgent: String = WEB_DESKTOP_USER_AGENT,
+        wwwClaim: String = "0",
+    ): JSONObject = executeJsonGetWithCookies(url, cookieHeader, csrfToken, userAgent, wwwClaim).json
+
+    private suspend fun tryWebViewJsonFallback(
+        url: String,
+        cookieHeader: String,
+        csrfToken: String,
+        userAgent: String,
+        wwwClaim: String,
+        reason: String,
+    ): JsonResponseWithCookies? {
+        val bridge = webViewBridge ?: return null
+        if (!url.startsWith("https://www.instagram.com", ignoreCase = true)) return null
+        val shortUrl = shortUrlForLog(url)
+        AppLogger.info("WebView", "اجرای درخواست جایگزین از طریق WebView ($reason)", shortUrl)
+
+        val wvResult = bridge.fetch(
+            url = url,
+            method = "GET",
+            cookieHeader = cookieHeader,
+            csrfToken = csrfToken,
+            wwwClaim = effectiveClaim(cookieHeader, wwwClaim),
+            userAgent = userAgent,
+        ) ?: return null
+
+        if (wvResult.wwwClaim.isNotBlank()) {
+            recordClaim(cookieHeader, wvResult.wwwClaim)
+        }
+        if (wvResult.error.isNotBlank()) {
+            AppLogger.warn("WebView", "خطای fetch در WebView", "$shortUrl -> ${wvResult.error}")
+            return null
+        }
+
+        val status = wvResult.status
+        val body = wvResult.body
+        if (status == 429) {
+            throw InstagramRateLimitException(
+                "اینستاگرام موقتاً محدودیت سرعت اعمال کرده است (429). چند دقیقه صبر کنید.",
+            )
+        }
+
+        val parsedJson = runCatching { JSONObject(body) }.getOrNull()
+        val msg = parsedJson?.optString("message").orEmpty()
+
+        if (msg.contains("challenge", ignoreCase = true) || msg.contains("checkpoint", ignoreCase = true)) {
+            AppLogger.error("WebView", "نیاز به تأیید امنیتی (Challenge)", "$shortUrl -> $msg")
+            throw InstagramSessionExpiredException(
+                "اینستاگرام درخواست تأیید امنیتی (Challenge) داده است. داخل صفحه ورود تأیید را انجام دهید.",
+            )
+        }
+        if (parsedJson?.optBoolean("require_login", false) == true || msg == "login_required") {
+            AppLogger.error("WebView", "سرور در پاسخ WebView وضعیت login_required داد", shortUrl)
+            throw InstagramSessionExpiredException("نشست اینستاگرام منقضی شده است. لطفاً دوباره متصل شوید.")
+        }
+
+        if (status in 200..299 && parsedJson != null) {
+            if (parsedJson.optString("status") == "fail") {
+                val failMsg = msg.ifBlank { "خطا در پاسخ سرور" }
+                AppLogger.warn("WebView", "پاسخ fail از WebView", "$shortUrl -> $failMsg")
+                throw InstagramApiException(failMsg)
+            }
+            AppLogger.success("WebView", "دریافت موفق از WebView ($status)", shortUrl)
+            return JsonResponseWithCookies(
+                json = parsedJson,
+                capturedCsrf = null,
+                capturedCookies = emptyMap(),
+                capturedWwwClaim = wvResult.wwwClaim.takeIf { it.isNotBlank() },
+            )
+        }
+
+        AppLogger.warn(
+            "WebView",
+            "پاسخ غیرموفق WebView (کد $status)",
+            "$shortUrl | msg=${msg.ifBlank { body.take(160) }}",
+        )
+        return null
+    }
 
     internal suspend fun executeJsonGetWithCookies(
         url: String,
         cookieHeader: String,
         csrfToken: String,
         userAgent: String = WEB_DESKTOP_USER_AGENT,
+        wwwClaim: String = "0",
     ): JsonResponseWithCookies {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
         val isSubdomainApi = url.startsWith("https://i.instagram.com", ignoreCase = true)
-        val fetchSite = if (isSubdomainApi) "same-site" else "same-origin"
+        val effectiveUa = if (isSubdomainApi) {
+            MOBILE_APP_USER_AGENT
+        } else {
+            userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
+        }
+        val activeClaim = effectiveClaim(cookieHeader, wwwClaim)
+        val shortUrl = shortUrlForLog(url)
 
         var attempt = 0
         while (true) {
@@ -1340,18 +1752,21 @@ class InstagramApiClient {
             val request = Request.Builder()
                 .url(url)
                 .get()
-                .header("User-Agent", userAgent)
+                .header("User-Agent", effectiveUa)
                 .header("Accept", "*/*")
                 .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
-                .header("Referer", "https://www.instagram.com/")
-                .header("Origin", "https://www.instagram.com")
                 .header("X-IG-App-ID", IG_APP_ID)
-                .header("X-ASBD-ID", IG_ASBD_ID)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .header("Sec-Fetch-Dest", "empty")
-                .header("Sec-Fetch-Mode", "cors")
-                .header("Sec-Fetch-Site", fetchSite)
+                .header("X-IG-WWW-Claim", activeClaim)
                 .apply {
+                    if (!isSubdomainApi) {
+                        header("Referer", "https://www.instagram.com/")
+                        header("Origin", "https://www.instagram.com")
+                        header("X-ASBD-ID", IG_ASBD_ID)
+                        header("X-Requested-With", "XMLHttpRequest")
+                        header("Sec-Fetch-Dest", "empty")
+                        header("Sec-Fetch-Mode", "cors")
+                        header("Sec-Fetch-Site", "same-origin")
+                    }
                     if (csrfToken.isNotBlank()) header("X-CSRFToken", csrfToken)
                     if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
                 }
@@ -1360,33 +1775,42 @@ class InstagramApiClient {
             val response = try {
                 client.newCall(request).execute()
             } catch (e: IOException) {
-                if (attempt < 3) {
+                if (attempt < 2) {
                     attempt++
-                    delay(1500L * attempt)
+                    delay(1200L * attempt)
                     continue
                 }
+                AppLogger.warn("HTTP", "خطای اتصال شبکه", "$shortUrl -> ${e.localizedMessage}")
                 throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
             }
 
             var rateLimited = false
+            var webViewFallbackReason: String? = null
             val result = response.use { resp ->
                 val code = resp.code
                 val body = resp.body?.string().orEmpty()
                 val capturedCookies = parseSetCookieMap(resp.headers("Set-Cookie"))
                 val capturedCsrf = capturedCookies["csrftoken"]
+                val capturedClaim = resp.header("x-ig-set-www-claim")
+                recordClaim(cookieHeader, capturedClaim)
 
                 if (code == 429) {
-                    if (attempt < 4) {
+                    if (attempt < 2) {
                         rateLimited = true
                         return@use null
                     }
-                    throw InstagramRateLimitException(
-                        "اینستاگرام موقتاً محدودیت سرعت اعمال کرده است (429). برای محافظت از حساب چند دقیقه صبر کنید.",
-                    )
+                    webViewFallbackReason = "HTTP 429"
+                    return@use null
                 }
 
                 if (code == 401 || code == 403) {
-                    val bodyMsg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                    val parsedErrJson = runCatching { JSONObject(body) }.getOrNull()
+                    val bodyMsg = parsedErrJson?.optString("message").orEmpty()
+                    AppLogger.warn(
+                        "HTTP",
+                        "مسدودسازی موقت یا عدم دسترسی ($code)",
+                        "$shortUrl | msg=${bodyMsg.ifBlank { body.take(150) }}",
+                    )
                     if (bodyMsg.contains("challenge", ignoreCase = true) ||
                         bodyMsg.contains("checkpoint", ignoreCase = true)
                     ) {
@@ -1394,14 +1818,27 @@ class InstagramApiClient {
                             "اینستاگرام درخواست تأیید امنیتی (Challenge) داده است. داخل صفحه اینستاگرام تأیید را انجام دهید.",
                         )
                     }
-                    throw InstagramSessionExpiredException(
-                        "نشست حساب اینستاگرام منقضی شده یا دسترسی محدود شده است. لطفاً دوباره متصل شوید.",
+                    if (!isSubdomainApi && webViewBridge != null) {
+                        webViewFallbackReason = "HTTP $code"
+                        return@use null
+                    }
+                    if (parsedErrJson?.optBoolean("require_login", false) == true || bodyMsg == "login_required") {
+                        throw InstagramSessionExpiredException(
+                            "نشست حساب اینستاگرام منقضی شده است. لطفاً دوباره متصل شوید.",
+                        )
+                    }
+                    throw InstagramEndpointBlockedException(
+                        code,
+                        "دسترسی به این بخش محدود شد (کد $code${if (bodyMsg.isNotBlank()) ": $bodyMsg" else ""}).",
                     )
                 }
+
                 if (code == 404) {
+                    AppLogger.warn("HTTP", "منبع یافت نشد (404)", shortUrl)
                     throw InstagramApiException("پست یا منبع مورد نظر یافت نشد یا صفحه خصوصی است.")
                 }
                 if (code !in 200..299) {
+                    AppLogger.warn("HTTP", "پاسخ نامعتبر سرور ($code)", shortUrl)
                     throw InstagramApiException("پاسخ نامعتبر از سرور اینستاگرام (کد $code).")
                 }
 
@@ -1409,9 +1846,19 @@ class InstagramApiClient {
                     JSONObject(body)
                 } catch (_: Exception) {
                     if (body.contains("login", ignoreCase = true) && body.contains("accounts/login", ignoreCase = true)) {
+                        AppLogger.warn("HTTP", "ریدایرکت به صفحه لاگین در پاسخ JSON", shortUrl)
+                        if (!isSubdomainApi && webViewBridge != null) {
+                            webViewFallbackReason = "HTML login redirect"
+                            return@use null
+                        }
                         throw InstagramSessionExpiredException(
                             "نیاز به ورود مجدد به اینستاگرام است.",
                         )
+                    }
+                    AppLogger.warn("HTTP", "پاسخ غیر JSON دریافت شد", "$shortUrl -> ${body.take(140)}")
+                    if (!isSubdomainApi && webViewBridge != null) {
+                        webViewFallbackReason = "Non-JSON response"
+                        return@use null
                     }
                     throw InstagramApiException("پاسخ دریافتی از اینستاگرام قابل پردازش نبود.")
                 }
@@ -1420,6 +1867,7 @@ class InstagramApiClient {
                 if (message.contains("challenge", ignoreCase = true) ||
                     message.contains("checkpoint", ignoreCase = true)
                 ) {
+                    AppLogger.error("HTTP", "چالش امنیتی اینستاگرام", "$shortUrl -> $message")
                     throw InstagramSessionExpiredException(
                         "اینستاگرام نیاز به تأیید امنیتی (Challenge) دارد. ابتدا آن را در صفحه ورود تأیید کنید.",
                     )
@@ -1428,6 +1876,11 @@ class InstagramApiClient {
                 if (json.optBoolean("require_login", false) ||
                     message == "login_required"
                 ) {
+                    AppLogger.warn("HTTP", "پاسخ require_login/login_required از OkHttp", shortUrl)
+                    if (!isSubdomainApi && webViewBridge != null) {
+                        webViewFallbackReason = "login_required"
+                        return@use null
+                    }
                     throw InstagramSessionExpiredException(
                         "نشست اینستاگرام شما منقضی شده است. لطفاً دوباره متصل شوید.",
                     )
@@ -1435,8 +1888,9 @@ class InstagramApiClient {
 
                 if (json.optString("status") == "fail") {
                     val msg = message.ifBlank { "خطا در دریافت اطلاعات از اینستاگرام" }
+                    AppLogger.warn("HTTP", "پاسخ fail از سرور", "$shortUrl -> $msg")
                     if (msg.contains("wait", ignoreCase = true) || msg.contains("rate", ignoreCase = true)) {
-                        if (attempt < 3) {
+                        if (attempt < 2) {
                             rateLimited = true
                             return@use null
                         }
@@ -1445,12 +1899,40 @@ class InstagramApiClient {
                     throw InstagramApiException(msg)
                 }
 
-                JsonResponseWithCookies(json, capturedCsrf, capturedCookies)
+                JsonResponseWithCookies(json, capturedCsrf, capturedCookies, capturedClaim)
+            }
+
+            val fallbackReason = webViewFallbackReason
+            if (fallbackReason != null) {
+                tryWebViewJsonFallback(
+                    url = url,
+                    cookieHeader = cookieHeader,
+                    csrfToken = csrfToken,
+                    userAgent = effectiveUa,
+                    wwwClaim = activeClaim,
+                    reason = fallbackReason,
+                )?.let { return it }
+
+                if (fallbackReason == "HTTP 429") {
+                    throw InstagramRateLimitException(
+                        "اینستاگرام موقتاً محدودیت سرعت اعمال کرده است (429). چند دقیقه صبر کنید.",
+                    )
+                }
+                if (fallbackReason == "login_required" || fallbackReason == "HTML login redirect") {
+                    throw InstagramSessionExpiredException(
+                        "نشست اینستاگرام شما منقضی شده است. لطفاً دوباره متصل شوید.",
+                    )
+                }
+                val codeVal = fallbackReason.removePrefix("HTTP ").toIntOrNull() ?: 403
+                throw InstagramEndpointBlockedException(
+                    codeVal,
+                    "دسترسی به $shortUrl مسدود شد ($fallbackReason).",
+                )
             }
 
             if (rateLimited) {
                 attempt++
-                delay(3500L * attempt)
+                delay(2800L * attempt)
                 continue
             }
             if (result != null) return result
@@ -1463,32 +1945,41 @@ class InstagramApiClient {
         cookieHeader: String,
         csrfToken: String,
         referer: String = "https://www.instagram.com/",
+        userAgent: String = WEB_DESKTOP_USER_AGENT,
+        wwwClaim: String = "0",
     ): Pair<Int, String> {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
-        val fetchSite = if (url.startsWith("https://i.instagram.com", ignoreCase = true)) {
-            "same-site"
+        val isSubdomainApi = url.startsWith("https://i.instagram.com", ignoreCase = true)
+        val effectiveUa = if (isSubdomainApi) {
+            MOBILE_APP_USER_AGENT
         } else {
-            "same-origin"
+            userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
         }
+        val activeClaim = effectiveClaim(cookieHeader, wwwClaim)
+        val shortUrl = shortUrlForLog(url)
+
         val bodyBuilder = FormBody.Builder()
         formParams.forEach { (k, v) -> bodyBuilder.add(k, v) }
         val request = Request.Builder()
             .url(url)
             .post(bodyBuilder.build())
-            .header("User-Agent", WEB_DESKTOP_USER_AGENT)
+            .header("User-Agent", effectiveUa)
             .header("Accept", "*/*")
             .header("Accept-Language", "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7")
-            .header("Referer", referer)
-            .header("Origin", "https://www.instagram.com")
             .header("X-IG-App-ID", IG_APP_ID)
-            .header("X-ASBD-ID", IG_ASBD_ID)
-            .header("X-Requested-With", "XMLHttpRequest")
-            .header("Sec-Fetch-Dest", "empty")
-            .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", fetchSite)
+            .header("X-IG-WWW-Claim", activeClaim)
             .apply {
+                if (!isSubdomainApi) {
+                    header("Referer", referer)
+                    header("Origin", "https://www.instagram.com")
+                    header("X-ASBD-ID", IG_ASBD_ID)
+                    header("X-Requested-With", "XMLHttpRequest")
+                    header("Sec-Fetch-Dest", "empty")
+                    header("Sec-Fetch-Mode", "cors")
+                    header("Sec-Fetch-Site", "same-origin")
+                }
                 if (csrfToken.isNotBlank()) header("X-CSRFToken", csrfToken)
                 if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
             }
@@ -1497,9 +1988,39 @@ class InstagramApiClient {
         val resp = try {
             client.newCall(request).execute()
         } catch (e: IOException) {
+            AppLogger.warn("HTTP-POST", "خطای اتصال POST", "$shortUrl -> ${e.localizedMessage}")
             throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
         }
-        return resp.use { it.code to (it.body?.string().orEmpty()) }
+        val (code, body) = resp.use { r ->
+            recordClaim(cookieHeader, r.header("x-ig-set-www-claim"))
+            r.code to (r.body?.string().orEmpty())
+        }
+
+        if (code !in 200..299 && !isSubdomainApi && webViewBridge != null) {
+            AppLogger.warn("HTTP-POST", "خطای POST ($code)؛ تلاش با WebView", shortUrl)
+            val wv = webViewBridge.fetch(
+                url = url,
+                method = "POST",
+                formParams = formParams,
+                cookieHeader = cookieHeader,
+                csrfToken = csrfToken,
+                wwwClaim = activeClaim,
+                referer = referer,
+                userAgent = effectiveUa,
+            )
+            if (wv != null) {
+                if (wv.wwwClaim.isNotBlank()) recordClaim(cookieHeader, wv.wwwClaim)
+                if (wv.status in 200..299) {
+                    AppLogger.success("WebView", "درخواست POST از WebView موفق بود", shortUrl)
+                    return wv.status to wv.body
+                }
+                AppLogger.warn("WebView", "پاسخ POST در WebView (${wv.status})", shortUrl)
+                if (wv.status > 0) return wv.status to wv.body
+            }
+        } else if (code !in 200..299) {
+            AppLogger.warn("HTTP-POST", "پاسخ ناموفق POST ($code)", "$shortUrl -> ${body.take(140)}")
+        }
+        return code to body
     }
 
     private fun extractCookieValue(cookieHeader: String, name: String): String {

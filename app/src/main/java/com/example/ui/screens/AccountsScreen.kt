@@ -98,6 +98,7 @@ fun AccountsScreen(
     onUpdateSessionViaWebView: (InstagramAccount) -> Unit,
     onUpdateSessionViaInput: (targetUserId: String, rawSession: String) -> Unit,
     onDeleteAccount: (String) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -219,12 +220,16 @@ fun AccountsScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = loginError.orEmpty(),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.padding(12.dp),
-                                    )
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Text(
+                                            text = loginError.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                        TextButton(onClick = onOpenLogs) {
+                                            Text("مشاهده لاگر (دلیل دقیق خطا)")
+                                        }
+                                    }
                                 }
                             }
 

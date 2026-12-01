@@ -19,6 +19,7 @@ import com.example.domain.model.MonitoredHashtag
 import com.example.domain.model.PairedDmPartner
 import com.example.domain.model.QueueItemStatus
 import com.example.domain.model.TelegramConfig
+import com.example.util.AppLogger
 import com.example.util.InstagramUrlParser
 import com.example.util.RssFeedExporter
 import com.example.worker.HashtagMonitorScheduler
@@ -81,7 +82,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     private val sessionRepository = SessionRepository(application)
     private val historyRepository = ExtractionHistoryRepository(dao)
     private val automationRepo = AutomationRepository(application, dao)
-    private val coreApi = InstagramApiClient()
+    private val coreApi = InstagramApiClient(application)
     private val extendedApi = InstagramExtendedApiClient(coreApi)
 
     val dmPartners: StateFlow<List<PairedDmPartner>> = automationRepo.dmPartnersFlow
@@ -194,7 +195,9 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    failures.add("$token: ${e.message ?: "خطا"}")
+                    val msg = e.message ?: "خطا"
+                    AppLogger.error("DMQueue", "خطا در معرفی پیج $token", msg)
+                    failures.add("$token: $msg")
                 }
                 if (idx < tokens.lastIndex) delay(1200L)
             }
@@ -317,6 +320,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AppLogger.error("DMQueue", "خطا در اسکن صندوق دایرکت", e.message.orEmpty())
                 _dmUiState.update {
                     it.copy(
                         isScanningInbox = false,
@@ -523,6 +527,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AppLogger.error("Hashtag", "خطا در جستجوی هشتگ #$cleanTag", e.message.orEmpty())
                 _hashtagUiState.update {
                     it.copy(
                         isSearchingTag = false,
@@ -674,6 +679,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                AppLogger.error("Hashtag", "خطا در بروزرسانی هشتگ‌ها", e.message.orEmpty())
                 _hashtagUiState.update {
                     it.copy(isRefreshingAll = false, error = e.message ?: "خطا در بروزرسانی هشتگ‌ها")
                 }

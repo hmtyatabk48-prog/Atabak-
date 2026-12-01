@@ -107,6 +107,7 @@ fun InfoGatherScreen(
     onStartGather: () -> Unit,
     onStopGather: () -> Unit,
     onInspectProfile: (String) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -337,12 +338,16 @@ fun InfoGatherScreen(
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = state.error.orEmpty(),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.padding(12.dp),
-                                    )
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        Text(
+                                            text = state.error.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                        )
+                                        TextButton(onClick = onOpenLogs) {
+                                            Text("مشاهده لاگر (دلیل دقیق خطا)")
+                                        }
+                                    }
                                 }
                             }
 

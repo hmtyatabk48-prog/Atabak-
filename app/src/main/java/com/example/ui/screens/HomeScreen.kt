@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.History
@@ -77,6 +78,7 @@ fun HomeScreen(
     account: InstagramAccount,
     accountCount: Int,
     recentBatches: List<ExtractionBatch>,
+    logErrorCount: Int = 0,
     onOpenExtract: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenProfileLookup: () -> Unit,
@@ -84,6 +86,7 @@ fun HomeScreen(
     onOpenDmQueue: () -> Unit,
     onOpenHashtagMonitor: () -> Unit,
     onOpenAccounts: () -> Unit,
+    onOpenLogs: () -> Unit = {},
     onOpenBatch: (String) -> Unit,
     onDeleteBatch: (String) -> Unit,
     onDisconnect: () -> Unit,
@@ -113,7 +116,9 @@ fun HomeScreen(
                     ConnectedAccountHeader(
                         account = account,
                         accountCount = accountCount,
+                        logErrorCount = logErrorCount,
                         onOpenAccounts = onOpenAccounts,
+                        onOpenLogs = onOpenLogs,
                         onDisconnectClick = { showLogoutConfirm = true },
                     )
                 }
@@ -240,6 +245,14 @@ fun HomeScreen(
                             onClick = onOpenHashtagMonitor,
                             modifier = Modifier.testTag("home_hashtag_monitor_card"),
                         )
+                        SecondaryToolCard(
+                            title = if (logErrorCount > 0) "لاگر و گزارش خطاها ($logErrorCount خطا)" else "لاگر و گزارش خطاها",
+                            subtitle = "نمایش دقیق وضعیت درخواست‌ها، پاسخ سرور، WebView و علت خطاها",
+                            icon = Icons.Rounded.BugReport,
+                            accent = if (logErrorCount > 0) CoralPrimary else IndigoSecondary,
+                            onClick = onOpenLogs,
+                            modifier = Modifier.testTag("home_logs_card"),
+                        )
                     }
                 }
 
@@ -349,7 +362,9 @@ fun HomeScreen(
 private fun ConnectedAccountHeader(
     account: InstagramAccount,
     accountCount: Int,
+    logErrorCount: Int,
     onOpenAccounts: () -> Unit,
+    onOpenLogs: () -> Unit,
     onDisconnectClick: () -> Unit,
 ) {
     Surface(
@@ -434,6 +449,17 @@ private fun ConnectedAccountHeader(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenLogs,
+                    modifier = Modifier.testTag("open_logs_header_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BugReport,
+                        contentDescription = "لاگر و گزارش خطاها",
+                        tint = if (logErrorCount > 0) CoralPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 

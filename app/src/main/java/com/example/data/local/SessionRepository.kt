@@ -197,6 +197,8 @@ class SessionRepository(private val context: Context) {
                     put("sessionCookie", acc.sessionCookie)
                     put("csrfToken", acc.csrfToken)
                     put("connectedAtMillis", acc.connectedAtMillis)
+                    put("userAgent", acc.userAgent)
+                    put("wwwClaim", acc.wwwClaim)
                 },
             )
         }
@@ -222,6 +224,8 @@ class SessionRepository(private val context: Context) {
                                 sessionCookie = cookie,
                                 csrfToken = obj.optString("csrfToken"),
                                 connectedAtMillis = obj.optLong("connectedAtMillis", 0L),
+                                userAgent = obj.optString("userAgent"),
+                                wwwClaim = obj.optString("wwwClaim", "0").ifBlank { "0" },
                             ),
                         )
                     }

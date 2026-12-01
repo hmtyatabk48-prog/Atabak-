@@ -35,6 +35,7 @@ import com.example.ui.screens.HashtagMonitorScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InfoGatherScreen
 import com.example.ui.screens.InstagramAuthScreen
+import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ProfileLookupScreen
 import com.example.ui.screens.ResultsTableScreen
 import com.example.ui.screens.SearchScreen
@@ -44,6 +45,8 @@ import com.example.ui.viewmodel.AutomationUiEvent
 import com.example.ui.viewmodel.AutomationViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.UiEvent
+import com.example.util.AppLogger
+import com.example.util.LogLevel
 
 object AppRoutes {
     const val ROUTE_HOME = "home"
@@ -55,6 +58,7 @@ object AppRoutes {
     const val ROUTE_INFO_GATHER = "info_gather"
     const val ROUTE_DM_QUEUE = "dm_queue"
     const val ROUTE_HASHTAG_MONITOR = "hashtag_monitor"
+    const val ROUTE_LOGS = "logs"
 }
 
 private sealed interface AccountAuthOverlay {
@@ -104,6 +108,10 @@ fun InstaCommentRoot(
     val hashtagUiState by automationViewModel.hashtagUiState.collectAsStateWithLifecycle()
     val monitoredHashtags by automationViewModel.monitoredHashtags.collectAsStateWithLifecycle()
     val hashtagPosts by automationViewModel.hashtagPosts.collectAsStateWithLifecycle()
+    val logEntries by AppLogger.entries.collectAsStateWithLifecycle()
+    val logErrorCount = remember(logEntries) {
+        logEntries.count { it.level == LogLevel.ERROR }
+    }
 
     if (!isSessionInitialized) {
         Box(
@@ -119,8 +127,11 @@ fun InstaCommentRoot(
     if (activeAccount == null) {
         var showInAppAuthScreen by remember { mutableStateOf(false) }
         var openSessionDialog by remember { mutableStateOf(false) }
+        var showPreLoginLogs by remember { mutableStateOf(false) }
 
-        if (showInAppAuthScreen) {
+        if (showPreLoginLogs) {
+            LogsScreen(onNavigateBack = { showPreLoginLogs = false })
+        } else if (showInAppAuthScreen) {
             InstagramAuthScreen(
                 isVerifying = isVerifyingLogin,
                 loginError = loginError,
@@ -163,6 +174,7 @@ fun InstaCommentRoot(
                     openSessionDialog = false
                     viewModel.clearLoginError()
                 },
+                onOpenLogs = { showPreLoginLogs = true },
             )
         }
         return
@@ -246,6 +258,7 @@ fun InstaCommentRoot(
                 account = activeAccount,
                 accountCount = savedAccounts.size,
                 recentBatches = recentBatches,
+                logErrorCount = logErrorCount,
                 onOpenExtract = {
                     viewModel.resetExtractFlow()
                     navController.navigate(AppRoutes.ROUTE_EXTRACT)
@@ -268,6 +281,9 @@ fun InstaCommentRoot(
                 onOpenAccounts = {
                     viewModel.clearLoginError()
                     navController.navigate(AppRoutes.ROUTE_ACCOUNTS)
+                },
+                onOpenLogs = {
+                    navController.navigate(AppRoutes.ROUTE_LOGS)
                 },
                 onOpenBatch = { batchId ->
                     navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
@@ -307,6 +323,7 @@ fun InstaCommentRoot(
                     }
                 },
                 onDeleteAccount = viewModel::deleteSavedAccount,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -324,6 +341,7 @@ fun InstaCommentRoot(
                 },
                 onReconnect = viewModel::disconnectAccount,
                 onInspectProfile = viewModel::inspectProfile,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -363,6 +381,7 @@ fun InstaCommentRoot(
                 onOpenBatch = { batchId ->
                     navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
                 },
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -372,6 +391,7 @@ fun InstaCommentRoot(
                 state = profileLookupState,
                 onQueryChange = viewModel::updateProfileLookupQuery,
                 onSubmit = viewModel::submitProfileLookup,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -385,6 +405,7 @@ fun InstaCommentRoot(
                 onStartGather = { viewModel.startInfoGather() },
                 onStopGather = viewModel::stopInfoGather,
                 onInspectProfile = viewModel::inspectProfile,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -410,6 +431,7 @@ fun InstaCommentRoot(
                 onOpenBatchResults = { batchId ->
                     navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
                 },
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -432,8 +454,13 @@ fun InstaCommentRoot(
                 onTelegramEnabledChange = { automationViewModel.updateTelegramFields(enabled = it) },
                 onSaveAndTestTelegram = automationViewModel::saveAndTestTelegram,
                 onInspectOwner = viewModel::inspectProfile,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
                 onNavigateBack = { navController.popBackStack() },
             )
+        }
+
+        composable(AppRoutes.ROUTE_LOGS) {
+            LogsScreen(onNavigateBack = { navController.popBackStack() })
         }
     }
 

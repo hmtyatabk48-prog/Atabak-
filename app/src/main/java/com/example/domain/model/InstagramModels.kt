@@ -59,6 +59,8 @@ data class InstagramAccount(
     val sessionCookie: String,
     val csrfToken: String,
     val connectedAtMillis: Long,
+    val userAgent: String = "",
+    val wwwClaim: String = "0",
 ) {
     fun extractSessionId(): String {
         return sessionCookie.split(";")

@@ -77,6 +77,7 @@ fun ConnectScreen(
     onOpenInAppAuth: () -> Unit,
     onConnectWithSessionIdOrCookie: (rawInput: String) -> Unit,
     onClearError: () -> Unit,
+    onOpenLogs: () -> Unit = {},
 ) {
     var showSessionIdDialog by remember(openSessionDialogInitially) {
         mutableStateOf(openSessionDialogInitially)
@@ -217,12 +218,16 @@ fun ConnectScreen(
                             .fillMaxWidth()
                             .padding(bottom = 12.dp),
                     ) {
-                        Text(
-                            text = loginError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(14.dp),
-                        )
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = loginError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            TextButton(onClick = onOpenLogs) {
+                                Text("مشاهده لاگر (دلیل دقیق خطا)")
+                            }
+                        }
                     }
                 }
 

@@ -55,6 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -100,6 +101,7 @@ fun ExtractScreen(
     onRetry: () -> Unit,
     onReconnect: () -> Unit,
     onInspectProfile: (String) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler {
@@ -180,6 +182,7 @@ fun ExtractScreen(
                         onStopAndShowPartial = onStopAndShowPartial,
                         onRetry = onRetry,
                         onReconnect = onReconnect,
+                        onOpenLogs = onOpenLogs,
                     )
                 }
             }
@@ -532,6 +535,7 @@ private fun LoadingExtractionStep(
     onStopAndShowPartial: () -> Unit,
     onRetry: () -> Unit,
     onReconnect: () -> Unit,
+    onOpenLogs: () -> Unit,
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseScale by infiniteTransition.animateFloat(
@@ -664,40 +668,49 @@ private fun LoadingExtractionStep(
         Spacer(modifier = Modifier.height(26.dp))
 
         if (state.extractionError != null) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (state.sessionExpired) {
-                    Button(
-                        onClick = onReconnect,
-                        colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                    ) {
-                        Text("اتصال مجدد به اینستاگرام")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (state.sessionExpired) {
+                        Button(
+                            onClick = onReconnect,
+                            colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                        ) {
+                            Text("اتصال مجدد به اینستاگرام")
+                        }
+                    } else {
+                        Button(
+                            onClick = onRetry,
+                            colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                        ) {
+                            Text("تلاش مجدد")
+                        }
                     }
-                } else {
-                    Button(
-                        onClick = onRetry,
-                        colors = ButtonDefaults.buttonColors(containerColor = CoralPrimary),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                    ) {
-                        Text("تلاش مجدد")
+                    if (state.hasPartialItems) {
+                        FilledTonalButton(
+                            onClick = onStopAndShowPartial,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                        ) {
+                            Text("مشاهده نتایج فعلی")
+                        }
                     }
                 }
-                if (state.hasPartialItems) {
-                    FilledTonalButton(
-                        onClick = onStopAndShowPartial,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                    ) {
-                        Text("مشاهده نتایج فعلی")
-                    }
+                TextButton(onClick = onOpenLogs) {
+                    Text("مشاهده لاگر (دلیل دقیق خطا)")
                 }
             }
         } else {

@@ -25,6 +25,7 @@ import com.example.domain.model.InstagramProfileInfo
 import com.example.domain.model.ParsedInstagramUrl
 import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
+import com.example.util.AppLogger
 import com.example.util.InstagramUrlParser
 import com.example.util.ProfileLookupTarget
 import kotlinx.coroutines.CancellationException
@@ -140,7 +141,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val sessionRepository = SessionRepository(application)
     private val dao = AppDatabase.getInstance(application).extractionDao()
     private val historyRepository = ExtractionHistoryRepository(dao)
-    private val apiClient = InstagramApiClient()
+    private val apiClient = InstagramApiClient(application)
     private val extendedApiClient = InstagramExtendedApiClient(apiClient)
 
     private val _isSessionInitialized = MutableStateFlow(false)
@@ -249,6 +250,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 onSuccess()
             } catch (e: Exception) {
+                AppLogger.error("Auth", "تأیید ورود با WebView ناموفق بود", e.message.orEmpty())
                 _loginError.value = e.message ?: "خطا در اتصال به حساب اینستاگرام"
             } finally {
                 _isVerifyingLogin.value = false
@@ -279,6 +281,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 onSuccess()
             } catch (e: Exception) {
+                AppLogger.error("Auth", "اتصال با Session ID ناموفق بود", e.message.orEmpty())
                 _loginError.value = e.message ?: "سشن آیدی واردشده معتبر نیست."
             } finally {
                 _isVerifyingLogin.value = false
@@ -310,6 +313,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     UiEvent.ShowMessage("سشن آیدی @${refreshed.username} به صورت خودکار از اینستاگرام بروزرسانی شد"),
                 )
             } catch (e: Exception) {
+                AppLogger.error("Auth", "بروزرسانی خودکار سشن @${targetAccount.username} ناموفق بود", e.message.orEmpty())
                 _loginError.value = e.message
                     ?: "خطا در بروزرسانی خودکار سشن؛ در صورت انقضای کامل، از جزئیات حساب دوباره وارد شوید."
             } finally {
@@ -466,6 +470,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: CancellationException) {
                 // Handled by stopAndShowPartialResults or flow reset
             } catch (e: InstagramSessionExpiredException) {
+                AppLogger.error("Extract", "خطای نشست حین استخراج ${parsedUrl.shortcode}", e.message.orEmpty())
                 _extractState.update {
                     it.copy(
                         extractionError = e.message ?: "نشست اینستاگرام منقضی شده است.",
@@ -473,6 +478,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (e: Exception) {
+                AppLogger.error("Extract", "خطای استخراج ${parsedUrl.shortcode}", e.message.orEmpty())
                 _extractState.update {
                     it.copy(
                         extractionError = e.message ?: "خطا در استخراج اطلاعات از اینستاگرام",
@@ -935,6 +941,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(isLoading = false, profile = info, error = null)
                 }
             } catch (e: Exception) {
+                AppLogger.error("Profile", "خطا در استعلام پروفایل $raw", e.message.orEmpty())
                 _profileLookupState.update {
                     it.copy(
                         isLoading = false,
@@ -1070,6 +1077,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (_: CancellationException) {
                 _infoGatherState.update { it.copy(isLoading = false) }
             } catch (e: Exception) {
+                AppLogger.error("InfoGather", "خطا در کسب اطلاعات برای $raw", e.message.orEmpty())
                 _infoGatherState.update {
                     it.copy(
                         isLoading = false,

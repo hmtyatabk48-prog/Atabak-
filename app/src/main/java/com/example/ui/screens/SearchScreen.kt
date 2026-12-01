@@ -99,6 +99,7 @@ fun SearchScreen(
     onSearchSubmit: (String?) -> Unit,
     onInspectProfile: (String) -> Unit,
     onOpenBatch: (String) -> Unit,
+    onOpenLogs: () -> Unit = {},
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -207,12 +208,16 @@ fun SearchScreen(
                                     .fillMaxWidth()
                                     .padding(top = 10.dp),
                             ) {
-                                Text(
-                                    text = state.error.orEmpty(),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(12.dp),
-                                )
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = state.error.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                    TextButton(onClick = onOpenLogs) {
+                                        Text("مشاهده لاگر (دلیل دقیق خطا)")
+                                    }
+                                }
                             }
                         }
 
