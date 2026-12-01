@@ -31,6 +31,12 @@ data class WebViewFetchResult(
     val error: String,
 )
 
+data class WebViewPostLink(
+    val href: String,
+    val imageUrl: String = "",
+    val altText: String = "",
+)
+
 data class WebViewHtmlSnapshot(
     val finalUrl: String,
     val title: String,
@@ -41,6 +47,9 @@ data class WebViewHtmlSnapshot(
     val viewerId: String,
     val viewerUsername: String,
     val jsonScripts: List<String>,
+    val capturedApiPayloads: List<String> = emptyList(),
+    val renderedBodyText: String = "",
+    val renderedPostLinks: List<WebViewPostLink> = emptyList(),
 )
 
 /**
@@ -57,6 +66,55 @@ class WebViewInstagramBridge private constructor(
     private var lastSyncedUserAgent: String = ""
     private var originReady: Boolean = false
     private var currentPageLoadDeferred: CompletableDeferred<String>? = null
+
+    private val captureInterceptorJs: String = """
+        (function() {
+            try {
+                if (window.__igHookInstalled) return;
+                window.__igHookInstalled = true;
+                window.__igCapturedPayloads = window.__igCapturedPayloads || [];
+                function pushPayload(txt) {
+                    if (!txt || typeof txt !== 'string') return;
+                    if (txt.length < 60 || txt.length > 650000) return;
+                    var trimmed = txt.trim();
+                    if (!(trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[')) return;
+                    if (window.__igCapturedPayloads.length < 45) {
+                        window.__igCapturedPayloads.push(txt);
+                    }
+                }
+                if (window.fetch) {
+                    var origFetch = window.fetch;
+                    window.fetch = function() {
+                        return origFetch.apply(this, arguments).then(function(resp) {
+                            try {
+                                var cloned = resp.clone();
+                                cloned.text().then(pushPayload).catch(function(){});
+                            } catch (e) {}
+                            return resp;
+                        });
+                    };
+                }
+                if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+                    var origOpen = window.XMLHttpRequest.prototype.open;
+                    var origSend = window.XMLHttpRequest.prototype.send;
+                    window.XMLHttpRequest.prototype.open = function(method, url) {
+                        this.__igUrl = String(url || '');
+                        return origOpen.apply(this, arguments);
+                    };
+                    window.XMLHttpRequest.prototype.send = function() {
+                        this.addEventListener('load', function() {
+                            try {
+                                if (!this.responseType || this.responseType === '' || this.responseType === 'text') {
+                                    pushPayload(this.responseText);
+                                }
+                            } catch (e) {}
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                }
+            } catch (e) {}
+        })();
+    """.trimIndent()
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun ensureWebViewOnMain(userAgent: String): WebView = withContext(Dispatchers.Main) {
@@ -90,10 +148,21 @@ class WebViewInstagramBridge private constructor(
             }
             addJavascriptInterface(BridgeJsInterface(), "IgBridge")
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(
+                    view: WebView?,
+                    url: String?,
+                    favicon: android.graphics.Bitmap?,
+                ) {
+                    if (url.orEmpty().contains("instagram.com", ignoreCase = true)) {
+                        view?.evaluateJavascript(captureInterceptorJs, null)
+                    }
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     val finishedUrl = url.orEmpty()
                     if (finishedUrl.contains("instagram.com", ignoreCase = true)) {
                         originReady = true
+                        view?.evaluateJavascript(captureInterceptorJs, null)
                     }
                     currentPageLoadDeferred?.complete(finishedUrl)
                 }
@@ -111,13 +180,19 @@ class WebViewInstagramBridge private constructor(
         val provided = parseCookies(cookieHeader)
         val incomingSid = provided["sessionid"].orEmpty()
         val existingSid = existing["sessionid"].orEmpty()
+        val incomingUid = provided["ds_user_id"].orEmpty()
+        val existingUid = existing["ds_user_id"].orEmpty()
 
         val domains = listOf("https://www.instagram.com", "https://i.instagram.com")
-        // If sessionid changed (e.g. account switched or pasted sessionid), ensure all provided cookies are written.
-        val sessionChanged = incomingSid.isNotBlank() && incomingSid != existingSid
+        // If sessionid or account changed, write provided cookies and reload origin page on next fetch.
+        val sessionChanged = (incomingSid.isNotBlank() && incomingSid != existingSid) ||
+            (incomingUid.isNotBlank() && incomingUid != existingUid)
+        if (sessionChanged) {
+            originReady = false
+        }
         provided.forEach { (k, v) ->
             val currentVal = existing[k].orEmpty()
-            if (sessionChanged || currentVal.isBlank() || (k in setOf("sessionid", "ds_user_id", "csrftoken") && currentVal != v)) {
+            if (sessionChanged || currentVal.isBlank() || (k in setOf("sessionid", "ds_user_id") && currentVal != v)) {
                 domains.forEach { domain ->
                     cm.setCookie(domain, "$k=$v; Path=/; Domain=.instagram.com; Secure")
                 }
@@ -180,8 +255,6 @@ class WebViewInstagramBridge private constructor(
             val wv = ensureWebViewOnMain(userAgent)
             ensureInstagramOrigin(wv)
 
-            // If target host differs (e.g., i.instagram.com) we still run fetch with credentials
-            // though same-origin www.instagram.com is always preferred for Chromium fetch.
             val reqId = UUID.randomUUID().toString()
             val deferred = CompletableDeferred<WebViewFetchResult>()
             pendingFetches[reqId] = deferred
@@ -189,7 +262,8 @@ class WebViewInstagramBridge private constructor(
             val cmCookies = withContext(Dispatchers.Main) {
                 parseCookies(CookieManager.getInstance().getCookie("https://www.instagram.com").orEmpty())
             }
-            val effectiveCsrf = csrfToken.ifBlank { cmCookies["csrftoken"].orEmpty() }
+            // Prefer live CookieManager csrftoken because Chromium sends that cookie with credentials: 'include'
+            val effectiveCsrf = cmCookies["csrftoken"]?.takeIf { it.isNotBlank() } ?: csrfToken
             val effectiveClaim = wwwClaim.ifBlank { "0" }
             val formBodyStr = if (method.equals("POST", ignoreCase = true) && formParams.isNotEmpty()) {
                 formParams.entries.joinToString("&") { (k, v) ->
@@ -220,11 +294,25 @@ class WebViewInstagramBridge private constructor(
                     var methodName = ${JSONObject.quote(method.uppercase())};
                     var headersObj = $headersJson;
                     var bodyStr = ${JSONObject.quote(formBodyStr)};
+                    var refererStr = ${JSONObject.quote(referer)};
+                    try {
+                        var m = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+                        if (m && m[1]) {
+                            headersObj['X-CSRFToken'] = decodeURIComponent(m[1]);
+                        }
+                        if (!headersObj['X-IG-WWW-Claim'] || headersObj['X-IG-WWW-Claim'] === '0') {
+                            var storedClaim = window.localStorage ? window.localStorage.getItem('www-claim-v2') : '';
+                            if (storedClaim) headersObj['X-IG-WWW-Claim'] = storedClaim;
+                        }
+                    } catch (e) {}
                     var opts = {
                         method: methodName,
                         credentials: 'include',
                         headers: headersObj
                     };
+                    if (refererStr && refererStr.indexOf('https://www.instagram.com') === 0) {
+                        opts.referrer = refererStr;
+                    }
                     if (methodName === 'POST' && bodyStr) {
                         opts.body = bodyStr;
                     }
@@ -279,8 +367,60 @@ class WebViewInstagramBridge private constructor(
                 return@withLock null
             }
 
-            // Give React hydration & data-sjs scripts a short window to settle
-            kotlinx.coroutines.delay(950L)
+            val isTagOrExplore = url.contains("/explore/", ignoreCase = true) || url.contains("/tags/", ignoreCase = true)
+            val isAccountsPage = url.contains("/accounts/", ignoreCase = true)
+
+            // Wait and poll until React/Relay hydrates live data & XHR/fetch payloads
+            val probeScript = """
+                (function() {
+                    try {
+                        var pCount = (window.__igCapturedPayloads || []).length;
+                        var linkCount = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]').length;
+                        var txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                        var hasStats = /followers|following|posts|فالوور|دنبال|پست|private|خصوصی/i.test(txt);
+                        return JSON.stringify({
+                            ready: document.readyState || '',
+                            pCount: pCount,
+                            linkCount: linkCount,
+                            bodyLen: txt.length,
+                            hasStats: hasStats
+                        });
+                    } catch (e) {
+                        return '{}';
+                    }
+                })();
+            """.trimIndent()
+
+            for (step in 0 until 10) {
+                kotlinx.coroutines.delay(if (step == 0) 800L else 520L)
+                if (step == 2 && !isAccountsPage) {
+                    withContext(Dispatchers.Main) {
+                        wv.evaluateJavascript("try { window.scrollBy(0, 420); } catch(e){}", null)
+                    }
+                }
+                val probeDeferred = CompletableDeferred<JSONObject?>()
+                withContext(Dispatchers.Main) {
+                    wv.evaluateJavascript(probeScript) { raw ->
+                        val obj = runCatching {
+                            val unwrapped = JSONTokener(raw ?: "{}").nextValue()
+                            JSONObject(unwrapped as? String ?: raw ?: "{}")
+                        }.getOrNull()
+                        probeDeferred.complete(obj)
+                    }
+                }
+                val probe = withTimeoutOrNull(2000L) { probeDeferred.await() } ?: continue
+                val pCount = probe.optInt("pCount", 0)
+                val linkCount = probe.optInt("linkCount", 0)
+                val bodyLen = probe.optInt("bodyLen", 0)
+                val hasStats = probe.optBoolean("hasStats", false)
+
+                val hydrated = when {
+                    isAccountsPage -> bodyLen > 40 && (pCount > 0 || step >= 1)
+                    isTagOrExplore -> (linkCount >= 6 && step >= 1) || (pCount >= 2 && step >= 2) || (linkCount >= 1 && step >= 4)
+                    else -> (hasStats && pCount >= 1 && step >= 1) || (hasStats && bodyLen > 120 && step >= 2)
+                }
+                if (hydrated) break
+            }
 
             val extractScript = """
                 (function() {
@@ -295,6 +435,22 @@ class WebViewInstagramBridge private constructor(
                             var txt = nodes[i].textContent || '';
                             if (txt.length > 20) scripts.push(txt);
                         }
+                        var links = [];
+                        var seenHref = {};
+                        var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"]');
+                        for (var j = 0; j < anchors.length && links.length < 48; j++) {
+                            var a = anchors[j];
+                            var href = a.href || a.getAttribute('href') || '';
+                            if (!href || seenHref[href]) continue;
+                            seenHref[href] = true;
+                            var img = a.querySelector('img');
+                            links.push({
+                                href: href,
+                                imageUrl: img ? (img.currentSrc || img.src || '') : '',
+                                altText: img ? (img.getAttribute('alt') || '') : ''
+                            });
+                        }
+                        var bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 6000) : '';
                         var html = document.documentElement ? document.documentElement.innerHTML : '';
                         var vMatch = html.match(/"viewerId":"(\d+)"/) || html.match(/"actorID":"(\d+)"/);
                         var pvIdx = html.indexOf('PolarisViewer');
@@ -309,7 +465,10 @@ class WebViewInstagramBridge private constructor(
                             ogImage: metaVal('property', 'og:image'),
                             viewerId: vMatch ? vMatch[1] : '',
                             viewerUsername: uMatch ? uMatch[1] : '',
-                            scripts: scripts
+                            scripts: scripts,
+                            capturedPayloads: (window.__igCapturedPayloads || []).slice(0, 45),
+                            bodyText: bodyText,
+                            postLinks: links
                         });
                     } catch (e) {
                         return '{}';
@@ -331,6 +490,29 @@ class WebViewInstagramBridge private constructor(
                                 if (s.isNotBlank()) add(s)
                             }
                         }
+                        val capArr = obj.optJSONArray("capturedPayloads") ?: JSONArray()
+                        val capList = buildList {
+                            for (i in 0 until capArr.length()) {
+                                val s = capArr.optString(i)
+                                if (s.isNotBlank()) add(s)
+                            }
+                        }
+                        val linksArr = obj.optJSONArray("postLinks") ?: JSONArray()
+                        val postLinks = buildList {
+                            for (i in 0 until linksArr.length()) {
+                                val l = linksArr.optJSONObject(i) ?: continue
+                                val href = l.optString("href")
+                                if (href.isNotBlank()) {
+                                    add(
+                                        WebViewPostLink(
+                                            href = href,
+                                            imageUrl = l.optString("imageUrl"),
+                                            altText = l.optString("altText"),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         WebViewHtmlSnapshot(
                             finalUrl = obj.optString("finalUrl"),
                             title = obj.optString("title"),
@@ -341,17 +523,20 @@ class WebViewInstagramBridge private constructor(
                             viewerId = obj.optString("viewerId"),
                             viewerUsername = obj.optString("viewerUsername"),
                             jsonScripts = list,
+                            capturedApiPayloads = capList,
+                            renderedBodyText = obj.optString("bodyText"),
+                            renderedPostLinks = postLinks,
                         )
                     }.getOrNull()
                     snapDeferred.complete(parsed)
                 }
             }
-            val snap = withTimeoutOrNull(6000L) { snapDeferred.await() }
+            val snap = withTimeoutOrNull(7000L) { snapDeferred.await() }
             if (snap != null) {
                 AppLogger.info(
                     "WebView",
-                    "اسکن DOM صفحه انجام شد",
-                    "url=$url -> final=${snap.finalUrl}, scripts=${snap.jsonScripts.size}",
+                    "اسکن DOM و API صفحه انجام شد",
+                    "url=$url -> scripts=${snap.jsonScripts.size}, captured=${snap.capturedApiPayloads.size}, links=${snap.renderedPostLinks.size}",
                 )
             }
             snap

@@ -227,6 +227,43 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun resendPairingCode(partner: PairedDmPartner) {
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _dmUiState.update { it.copy(isPairing = true, error = null) }
+            try {
+                val dmText = "کد اتصال هوشمند اینستاکامینت: ${partner.pairingCode}\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
+                val sendRes = extendedApi.sendDirectMessageToUser(partner.userId, dmText, account)
+                automationRepo.upsertDmPartner(
+                    partner.copy(
+                        dmSent = partner.dmSent || sendRes.sent,
+                        threadId = sendRes.threadId.ifBlank { partner.threadId },
+                    ),
+                )
+                _dmUiState.update {
+                    it.copy(
+                        isPairing = false,
+                        statusBanner = if (sendRes.sent) {
+                            "کد تأیید برای @${partner.username} در دایرکت ارسال شد."
+                        } else {
+                            sendRes.noteFa
+                        },
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _dmUiState.update {
+                    it.copy(isPairing = false, error = e.message ?: "خطا در ارسال مجدد کد")
+                }
+            }
+        }
+    }
+
     fun deletePartner(userId: String) {
         viewModelScope.launch {
             automationRepo.deleteDmPartner(userId)
@@ -254,9 +291,13 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 var verifiedNow = 0
                 val updatedPartners = partners.map { partner ->
                     var nextPartner = partner
+                    val partnerUsernameLower = partner.username.lowercase()
                     val matchingThreadId = inbox.threadUsersByThreadId.entries
                         .firstOrNull { (_, userIds) -> partner.userId in userIds }
                         ?.key
+                        ?: inbox.threadUsernamesByThreadId.entries
+                            .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
+                            ?.key
                         ?: partner.threadId
 
                     if (matchingThreadId.isNotBlank() && nextPartner.threadId != matchingThreadId) {
@@ -264,7 +305,12 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
                         val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
-                        if (msgs.any { it.contains(partner.pairingCode, ignoreCase = true) }) {
+                        val codeDigits = partner.pairingCode.substringAfter("IC-", "")
+                        val codeMatched = msgs.any { msg ->
+                            msg.contains(partner.pairingCode, ignoreCase = true) ||
+                                (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
+                        }
+                        if (codeMatched) {
                             nextPartner = nextPartner.copy(isVerified = true)
                             verifiedNow++
                         }
@@ -312,6 +358,12 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 val banner = buildString {
                     append("بررسی دایرکت انجام شد: $enqueued پست جدید به صف اضافه شد")
                     if (verifiedNow > 0) append(" • $verifiedNow حساب با کد تأیید فعال شد")
+                    if (enqueued == 0 && verifiedNow == 0) {
+                        val unverifiedCount = updatedPartners.count { !it.isVerified }
+                        if (unverifiedCount > 0) {
+                            append(" • اگر کد را در پیوی فرستاده‌اید، دکمه «تأیید اتصال» روی کارت پیج را بزنید.")
+                        }
+                    }
                 }
                 _dmUiState.update { it.copy(isScanningInbox = false, statusBanner = banner) }
                 if (autoStartQueue && enqueued > 0) {
@@ -370,6 +422,14 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             val account = requireActiveAccount()
             if (account == null) {
                 _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            if (automationRepo.getNextPendingQueueItem() == null) {
+                _dmUiState.update {
+                    it.copy(
+                        statusBanner = "صف در حال حاضر خالی است؛ ابتدا در دایرکت پست بفرستید و «بررسی دایرکت» را بزنید یا لینک پست را دستی اضافه کنید.",
+                    )
+                }
                 return@launch
             }
             _dmUiState.update { it.copy(isQueueRunning = true, error = null) }

@@ -1536,25 +1536,42 @@ class InstagramApiClient(appContext: Context? = null) {
         false
     }
 
+    private fun hasHydratedInstagramData(snap: WebViewHtmlSnapshot): Boolean {
+        val desc = snap.ogDescription.ifBlank { snap.description }
+        if (desc.contains("Followers", ignoreCase = true) || desc.contains("فالوور")) {
+            return true
+        }
+        val hasViewer = snap.viewerId.isNotBlank() && snap.viewerUsername.isNotBlank()
+        val hasDomainScript = snap.jsonScripts.any { raw ->
+            raw.contains("edge_followed_by", ignoreCase = true) ||
+                raw.contains("follower_count", ignoreCase = true) ||
+                raw.contains("shortcode_media", ignoreCase = true) ||
+                raw.contains("edge_hashtag_to_media", ignoreCase = true)
+        }
+        return hasViewer || hasDomainScript
+    }
+
     internal suspend fun fetchHtmlSnapshotWithFallback(
         url: String,
         account: InstagramAccount,
+        preferWebView: Boolean = false,
     ): WebViewHtmlSnapshot? {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) return null
         val ua = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
         val shortUrl = shortUrlForLog(url)
 
-        val (code, html) = runCatching {
-            executeTextGet(url, account.sessionCookie, ua)
-        }.getOrDefault(0 to "")
+        if (!preferWebView) {
+            val (code, html) = runCatching {
+                executeTextGet(url, account.sessionCookie, ua)
+            }.getOrDefault(0 to "")
 
-        if (code in 200..299 && html.isNotBlank() && !html.contains("accounts/login", ignoreCase = true)) {
-            val parsed = parseHtmlToSnapshot(url, html)
-            if (parsed.jsonScripts.isNotEmpty() || parsed.ogTitle.isNotBlank() || parsed.ogDescription.isNotBlank()) {
-                return parsed
+            if (code in 200..299 && html.isNotBlank() && !html.contains("accounts/login", ignoreCase = true)) {
+                val parsed = parseHtmlToSnapshot(url, html)
+                if (hasHydratedInstagramData(parsed)) {
+                    return parsed
+                }
             }
-        } else {
-            AppLogger.warn("HTML", "دریافت HTML با OkHttp ناکافی بود (کد $code)؛ انتقال به WebView", shortUrl)
+            AppLogger.info("HTML", "صفحه نیاز به اجرای جاوااسکریپت در WebView دارد (کد $code)", shortUrl)
         }
 
         val bridge = webViewBridge ?: return null
@@ -1833,12 +1850,23 @@ class InstagramApiClient(appContext: Context? = null) {
                     )
                 }
 
-                if (code == 404) {
-                    AppLogger.warn("HTTP", "منبع یافت نشد (404)", shortUrl)
-                    throw InstagramApiException("پست یا منبع مورد نظر یافت نشد یا صفحه خصوصی است.")
+                if (code == 400 || code == 404) {
+                    AppLogger.warn("HTTP", "پاسخ $code از OkHttp", shortUrl)
+                    if (!isSubdomainApi && webViewBridge != null) {
+                        webViewFallbackReason = "HTTP $code"
+                        return@use null
+                    }
+                    if (code == 404) {
+                        throw InstagramApiException("پست یا منبع مورد نظر یافت نشد یا صفحه خصوصی است.")
+                    }
+                    throw InstagramApiException("پاسخ نامعتبر از سرور اینستاگرام (کد $code).")
                 }
                 if (code !in 200..299) {
                     AppLogger.warn("HTTP", "پاسخ نامعتبر سرور ($code)", shortUrl)
+                    if (!isSubdomainApi && webViewBridge != null) {
+                        webViewFallbackReason = "HTTP $code"
+                        return@use null
+                    }
                     throw InstagramApiException("پاسخ نامعتبر از سرور اینستاگرام (کد $code).")
                 }
 
@@ -1924,6 +1952,9 @@ class InstagramApiClient(appContext: Context? = null) {
                     )
                 }
                 val codeVal = fallbackReason.removePrefix("HTTP ").toIntOrNull() ?: 403
+                if (codeVal == 404) {
+                    throw InstagramApiException("پست یا منبع مورد نظر یافت نشد یا صفحه خصوصی است.")
+                }
                 throw InstagramEndpointBlockedException(
                     codeVal,
                     "دسترسی به $shortUrl مسدود شد ($fallbackReason).",
@@ -1947,6 +1978,7 @@ class InstagramApiClient(appContext: Context? = null) {
         referer: String = "https://www.instagram.com/",
         userAgent: String = WEB_DESKTOP_USER_AGENT,
         wwwClaim: String = "0",
+        preferWebView: Boolean = false,
     ): Pair<Int, String> {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
@@ -1959,6 +1991,28 @@ class InstagramApiClient(appContext: Context? = null) {
         }
         val activeClaim = effectiveClaim(cookieHeader, wwwClaim)
         val shortUrl = shortUrlForLog(url)
+
+        if (preferWebView && !isSubdomainApi && webViewBridge != null) {
+            val wvDirect = webViewBridge.fetch(
+                url = url,
+                method = "POST",
+                formParams = formParams,
+                cookieHeader = cookieHeader,
+                csrfToken = csrfToken,
+                wwwClaim = activeClaim,
+                referer = referer,
+                userAgent = effectiveUa,
+            )
+            if (wvDirect != null) {
+                if (wvDirect.wwwClaim.isNotBlank()) recordClaim(cookieHeader, wvDirect.wwwClaim)
+                if (wvDirect.status in 200..299) {
+                    AppLogger.success("WebView", "درخواست POST مستقیم WebView موفق بود", shortUrl)
+                    return wvDirect.status to wvDirect.body
+                }
+                AppLogger.warn("WebView", "پاسخ POST مستقیم WebView (${wvDirect.status})", shortUrl)
+                if (wvDirect.status > 0) return wvDirect.status to wvDirect.body
+            }
+        }
 
         val bodyBuilder = FormBody.Builder()
         formParams.forEach { (k, v) -> bodyBuilder.add(k, v) }

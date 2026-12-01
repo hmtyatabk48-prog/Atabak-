@@ -418,6 +418,7 @@ fun InstaCommentRoot(
                 onUsernamesChange = automationViewModel::updateDmUsernamesInput,
                 onPairSubmit = automationViewModel::pairUsernamesFromInput,
                 onConfirmPartner = automationViewModel::confirmPartnerVerified,
+                onResendCode = automationViewModel::resendPairingCode,
                 onDeletePartner = automationViewModel::deletePartner,
                 onScanInbox = { automationViewModel.scanDmInboxAndEnqueue(autoStartQueue = true) },
                 onManualPostUrlChange = automationViewModel::updateManualQueueUrl,

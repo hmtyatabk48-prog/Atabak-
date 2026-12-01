@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -94,6 +95,7 @@ fun DmQueueScreen(
     onUsernamesChange: (String) -> Unit,
     onPairSubmit: () -> Unit,
     onConfirmPartner: (PairedDmPartner) -> Unit,
+    onResendCode: (PairedDmPartner) -> Unit = {},
     onDeletePartner: (String) -> Unit,
     onScanInbox: () -> Unit,
     onManualPostUrlChange: (String) -> Unit,
@@ -295,6 +297,7 @@ fun DmQueueScreen(
                                 }
                             },
                             onConfirm = { onConfirmPartner(partner) },
+                            onResend = { onResendCode(partner) },
                             onDelete = { onDeletePartner(partner.userId) },
                         )
                     }
@@ -348,9 +351,10 @@ fun DmQueueScreen(
                                     onClick = onScanInbox,
                                     enabled = !state.isScanningInbox,
                                     shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .testTag("scan_dm_inbox_button"),
                                 ) {
                                     if (state.isScanningInbox) {
@@ -359,7 +363,7 @@ fun DmQueueScreen(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("اسکن دایرکت…")
+                                        Text("اسکن دایرکت…", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     } else {
                                         Icon(
                                             imageVector = Icons.Rounded.Sync,
@@ -367,20 +371,21 @@ fun DmQueueScreen(
                                             modifier = Modifier.size(18.dp),
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
-                                        Text("بررسی پیام‌های جدید")
+                                        Text("بررسی دایرکت", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
 
                                 Button(
                                     onClick = if (state.isQueueRunning) onPauseQueue else onStartQueue,
                                     shape = RoundedCornerShape(14.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = if (state.isQueueRunning) AmberAccent else IndigoSecondary,
                                         contentColor = Color.White,
                                     ),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .testTag("toggle_queue_run_button"),
                                 ) {
                                     Icon(
@@ -389,7 +394,11 @@ fun DmQueueScreen(
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (state.isQueueRunning) "توقف موقت صف" else "اجرای صف")
+                                    Text(
+                                        text = if (state.isQueueRunning) "توقف صف" else "اجرای صف",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
 
@@ -416,21 +425,30 @@ fun DmQueueScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                    OutlinedTextField(
-                                        value = state.manualPostUrlInput,
-                                        onValueChange = onManualPostUrlChange,
-                                        placeholder = {
+                                OutlinedTextField(
+                                    value = state.manualPostUrlInput,
+                                    onValueChange = onManualPostUrlChange,
+                                    label = {
+                                        Text(
+                                            text = "افزودن لینک پست به صف",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    placeholder = {
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                                             Text(
-                                                text = "افزودن مستقیم لینک پست به صف…",
+                                                text = "https://instagram.com/p/...",
                                                 fontFamily = PlusJakartaFontFamily,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
-                                        },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.weight(1f),
+                                )
                                 FilledTonalButton(
                                     onClick = onManualEnqueue,
                                     shape = RoundedCornerShape(12.dp),
@@ -501,12 +519,14 @@ fun DmQueueScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PairedPartnerCard(
     partner: PairedDmPartner,
     onCopyCode: () -> Unit,
     onOpenDm: () -> Unit,
     onConfirm: () -> Unit,
+    onResend: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Surface(
@@ -524,12 +544,17 @@ private fun PairedPartnerCard(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "@${partner.username}",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontFamily = PlusJakartaFontFamily,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = "@${partner.username}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontFamily = PlusJakartaFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                        }
                         Spacer(modifier = Modifier.width(6.dp))
                         Surface(
                             shape = RoundedCornerShape(50),
@@ -539,14 +564,19 @@ private fun PairedPartnerCard(
                                 text = if (partner.isVerified) "تأییدشده" else "در انتظار کد",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (partner.isVerified) EmeraldConnected else AmberAccent,
+                                maxLines = 1,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                             )
                         }
                     }
                     Text(
-                        text = if (partner.dmSent) "کد در دایرکت ارسال شد" else "ارسال خودکار دایرکت انجام نشد؛ کد را دستی در پیوی بفرستید",
+                        text = when {
+                            partner.isVerified -> "متصل و تأییدشده • آماده دریافت خودکار پست از دایرکت"
+                            partner.dmSent -> "کد در دایرکت ارسال شد؛ پس از ارسال کد یا پست «بررسی دایرکت» را بزنید"
+                            else -> "ارسال خودکار دایرکت انجام نشد؛ کد را دستی بفرستید یا دوباره تلاش کنید"
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (partner.isVerified) EmeraldConnected else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 IconButton(onClick = onDelete) {
@@ -572,38 +602,67 @@ private fun PairedPartnerCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text(
-                        text = "کد اتصال: ${partner.pairingCode}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontFamily = PlusJakartaFontFamily,
-                        fontWeight = FontWeight.Bold,
+                        text = "کد اتصال:",
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
-                    Icon(
-                        imageVector = Icons.Rounded.ContentCopy,
-                        contentDescription = "کپی کد",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            Text(
+                                text = partner.pairingCode,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontFamily = PlusJakartaFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "کپی کد",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedButton(
                     onClick = onOpenDm,
                     shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 44.dp),
                 ) {
                     Text("باز کردن دایرکت", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (!partner.dmSent) {
+                    FilledTonalButton(
+                        onClick = onResend,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("ارسال خودکار کد", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 if (!partner.isVerified) {
                     Button(
                         onClick = onConfirm,
                         shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldConnected),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MarkChatRead,
