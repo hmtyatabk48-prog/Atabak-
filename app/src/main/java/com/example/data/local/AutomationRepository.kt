@@ -5,6 +5,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.ExtractionQueueItem
@@ -13,6 +14,8 @@ import com.example.domain.model.HashtagPost
 import com.example.domain.model.MonitoredHashtag
 import com.example.domain.model.PairedDmPartner
 import com.example.domain.model.QueueItemStatus
+import com.example.domain.model.RefreshIntervalUnit
+import com.example.domain.model.RssRefreshConfig
 import com.example.domain.model.TelegramConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -32,6 +35,8 @@ class AutomationRepository(
         val TELEGRAM_ENABLED = booleanPreferencesKey("tg_enabled")
         val QUEUE_EXTRACTION_TYPE = stringPreferencesKey("dm_queue_extraction_type")
         val LATEST_DM_MESSAGE = stringPreferencesKey("dm_latest_inbox_message")
+        val RSS_REFRESH_AMOUNT = intPreferencesKey("rss_refresh_amount")
+        val RSS_REFRESH_UNIT = stringPreferencesKey("rss_refresh_unit")
     }
 
     val telegramConfigFlow: Flow<TelegramConfig> = context.botPrefsDataStore.data.map { prefs ->
@@ -45,6 +50,14 @@ class AutomationRepository(
         )
     }
 
+    val rssRefreshConfigFlow: Flow<RssRefreshConfig> = context.botPrefsDataStore.data.map { prefs ->
+        val unit = runCatching {
+            RefreshIntervalUnit.valueOf(prefs[Keys.RSS_REFRESH_UNIT].orEmpty())
+        }.getOrDefault(RefreshIntervalUnit.HOURS)
+        val rawAmount = prefs[Keys.RSS_REFRESH_AMOUNT] ?: 2
+        RssRefreshConfig(amount = rawAmount, unit = unit)
+    }
+
     val queueExtractionTypeFlow: Flow<ExtractionType> = context.botPrefsDataStore.data.map { prefs ->
         val name = prefs[Keys.QUEUE_EXTRACTION_TYPE].orEmpty()
         runCatching { ExtractionType.valueOf(name) }.getOrDefault(ExtractionType.COMMENTS_ONLY)
@@ -52,6 +65,15 @@ class AutomationRepository(
 
     val latestDmMessageFlow: Flow<String> = context.botPrefsDataStore.data.map { prefs ->
         prefs[Keys.LATEST_DM_MESSAGE].orEmpty()
+    }
+
+    suspend fun getRssRefreshConfig(): RssRefreshConfig = rssRefreshConfigFlow.first()
+
+    suspend fun saveRssRefreshConfig(config: RssRefreshConfig) {
+        context.botPrefsDataStore.edit { prefs ->
+            prefs[Keys.RSS_REFRESH_AMOUNT] = config.safeAmount
+            prefs[Keys.RSS_REFRESH_UNIT] = config.unit.name
+        }
     }
 
     suspend fun getQueueExtractionType(): ExtractionType = queueExtractionTypeFlow.first()
@@ -193,6 +215,8 @@ class AutomationRepository(
         lastMessageAtMillis = lastMessageAtMillis,
         verifiedAtMillis = verifiedAtMillis,
         baselinePostKeys = baselinePostKeys,
+        welcomeDmSent = welcomeDmSent,
+        dmDeliveryError = dmDeliveryError,
     )
 
     private fun PairedDmPartner.toEntity() = PairedDmPartnerEntity(
@@ -210,6 +234,8 @@ class AutomationRepository(
         lastMessageAtMillis = lastMessageAtMillis,
         verifiedAtMillis = verifiedAtMillis,
         baselinePostKeys = baselinePostKeys,
+        welcomeDmSent = welcomeDmSent,
+        dmDeliveryError = dmDeliveryError,
     )
 
     private fun ExtractionQueueEntity.toDomain() = ExtractionQueueItem(
@@ -227,6 +253,8 @@ class AutomationRepository(
         errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
         completedAtMillis = completedAtMillis,
+        sourceThreadId = sourceThreadId,
+        dmReplySent = dmReplySent,
     )
 
     private fun ExtractionQueueItem.toEntity() = ExtractionQueueEntity(
@@ -242,6 +270,8 @@ class AutomationRepository(
         errorMessage = errorMessage,
         createdAtMillis = createdAtMillis,
         completedAtMillis = completedAtMillis,
+        sourceThreadId = sourceThreadId,
+        dmReplySent = dmReplySent,
     )
 
     private fun MonitoredHashtagEntity.toDomain() = MonitoredHashtag(

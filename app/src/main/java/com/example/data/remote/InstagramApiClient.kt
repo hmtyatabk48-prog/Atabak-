@@ -54,8 +54,115 @@ class InstagramApiClient(appContext: Context? = null) {
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
+
+    internal data class RedirectCallOutcome(
+        val code: Int,
+        val finalUrl: String,
+        val finalPath: String,
+        val body: String,
+        val capturedCookies: Map<String, String>,
+        val capturedClaim: String?,
+        val redirectedToLoginOrChallenge: Boolean,
+        val locationHeader: String,
+    )
+
+    internal fun executeWithManualRedirects(
+        initialRequest: Request,
+        initialCookieHeader: String = "",
+        maxHops: Int = 5,
+    ): RedirectCallOutcome {
+        val mergedCookies = LinkedHashMap<String, String>()
+        initialCookieHeader.split(";").forEach { part ->
+            val eq = part.indexOf('=')
+            if (eq > 0) {
+                val k = part.substring(0, eq).trim()
+                val v = part.substring(eq + 1).trim()
+                if (k.isNotBlank() && v.isNotBlank()) mergedCookies[k] = v
+            }
+        }
+        val extraCapturedCookies = LinkedHashMap<String, String>()
+        var capturedClaim: String? = null
+        var currentRequest = initialRequest
+
+        for (hop in 0..maxHops) {
+            val cookieStr = mergedCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            val hopRequest = if (hop == 0 && cookieStr.isBlank()) {
+                currentRequest
+            } else {
+                currentRequest.newBuilder().apply {
+                    if (cookieStr.isNotBlank()) header("Cookie", cookieStr)
+                }.build()
+            }
+
+            client.newCall(hopRequest).execute().use { resp ->
+                val hopSetCookies = parseSetCookieMap(resp.headers("Set-Cookie"))
+                hopSetCookies.forEach { (k, v) ->
+                    mergedCookies[k] = v
+                    extraCapturedCookies[k] = v
+                }
+                val claimHdr = resp.header("x-ig-set-www-claim")
+                if (!claimHdr.isNullOrBlank() && claimHdr != "0") {
+                    capturedClaim = claimHdr
+                }
+
+                val code = resp.code
+                val location = resp.header("Location").orEmpty()
+                if (code in setOf(301, 302, 303, 307, 308) && location.isNotBlank()) {
+                    val resolvedUrl = resp.request.url.resolve(location)?.toString().orEmpty()
+                    val isAuthWall = resolvedUrl.contains("accounts/login", ignoreCase = true) ||
+                        resolvedUrl.contains("/challenge", ignoreCase = true) ||
+                        resolvedUrl.contains("/checkpoint", ignoreCase = true)
+                    if (isAuthWall || hop == maxHops || !InstagramUrlParser.isSafeInstagramHttpsUrl(resolvedUrl)) {
+                        return RedirectCallOutcome(
+                            code = code,
+                            finalUrl = resolvedUrl.ifBlank { resp.request.url.toString() },
+                            finalPath = resolvedUrl,
+                            body = "",
+                            capturedCookies = extraCapturedCookies,
+                            capturedClaim = capturedClaim,
+                            redirectedToLoginOrChallenge = isAuthWall,
+                            locationHeader = resolvedUrl.ifBlank { location },
+                        )
+                    }
+                    currentRequest = if (code == 303 || code == 301 || code == 302) {
+                        currentRequest.newBuilder()
+                            .url(resolvedUrl)
+                            .get()
+                            .build()
+                    } else {
+                        currentRequest.newBuilder()
+                            .url(resolvedUrl)
+                            .build()
+                    }
+                } else {
+                    return RedirectCallOutcome(
+                        code = code,
+                        finalUrl = resp.request.url.toString(),
+                        finalPath = resp.request.url.encodedPath,
+                        body = resp.body?.string().orEmpty(),
+                        capturedCookies = extraCapturedCookies,
+                        capturedClaim = capturedClaim,
+                        redirectedToLoginOrChallenge = false,
+                        locationHeader = location,
+                    )
+                }
+            }
+        }
+
+        return RedirectCallOutcome(
+            code = 302,
+            finalUrl = initialRequest.url.toString(),
+            finalPath = initialRequest.url.encodedPath,
+            body = "",
+            capturedCookies = extraCapturedCookies,
+            capturedClaim = capturedClaim,
+            redirectedToLoginOrChallenge = false,
+            locationHeader = "",
+        )
+    }
 
     companion object {
         internal const val IG_APP_ID = "936619743392459"
@@ -470,7 +577,7 @@ class InstagramApiClient(appContext: Context? = null) {
                     return@withContext parseMediaInfoObject(mediaNode, parsedUrl)
                 }
             }
-            if (snap.ogDescription.isNotBlank() || snap.ogImage.isNotBlank()) {
+            if (snap.ogDescription.isNotBlank() || snap.ogImage.isNotBlank() || snap.ogVideo.isNotBlank()) {
                 return@withContext PostMetadata(
                     mediaId = candidateId,
                     shortcode = parsedUrl.shortcode,
@@ -487,6 +594,8 @@ class InstagramApiClient(appContext: Context? = null) {
                     likeCount = 0,
                     commentCount = 0,
                     viewOrPlayCount = 0,
+                    isVideo = snap.ogVideo.isNotBlank() || parsedUrl.postType == "reel" || parsedUrl.postType == "tv",
+                    videoUrl = snap.ogVideo,
                 )
             }
         }
@@ -507,6 +616,8 @@ class InstagramApiClient(appContext: Context? = null) {
             likeCount = 0,
             commentCount = 0,
             viewOrPlayCount = 0,
+            isVideo = parsedUrl.postType == "reel" || parsedUrl.postType == "tv",
+            videoUrl = "",
         )
     }
 
@@ -548,6 +659,11 @@ class InstagramApiClient(appContext: Context? = null) {
 
         val caption = mediaObj.optJSONObject("caption")?.optString("text").orEmpty()
         val thumb = extractBestThumbnail(mediaObj)
+        val vidUrl = extractBestVideoUrl(mediaObj)
+        val isVideo = vidUrl.isNotBlank() ||
+            mediaObj.optBoolean("is_video", false) ||
+            mediaObj.optInt("media_type", 0) == 2 ||
+            mediaObj.optString("product_type") == "clips"
         val takenAt = mediaObj.optLong("taken_at", 0L)
         val likeCount = mediaObj.optInt("like_count", 0)
         val commentCount = mediaObj.optInt("comment_count", 0)
@@ -570,6 +686,8 @@ class InstagramApiClient(appContext: Context? = null) {
             likeCount = likeCount,
             commentCount = commentCount,
             viewOrPlayCount = viewCount,
+            isVideo = isVideo,
+            videoUrl = vidUrl,
         )
     }
 
@@ -581,6 +699,7 @@ class InstagramApiClient(appContext: Context? = null) {
         val owner = gql.optJSONObject("owner")
         val captionEdges = gql.optJSONObject("edge_media_to_caption")?.optJSONArray("edges")
         val caption = captionEdges?.optJSONObject(0)?.optJSONObject("node")?.optString("text").orEmpty()
+        val vidUrl = extractBestVideoUrl(gql)
         return PostMetadata(
             mediaId = id,
             shortcode = gql.optString("shortcode").ifBlank { parsedUrl.shortcode },
@@ -598,7 +717,29 @@ class InstagramApiClient(appContext: Context? = null) {
             commentCount = gql.optJSONObject("edge_media_to_parent_comment")?.optInt("count", 0)
                 ?: gql.optJSONObject("edge_media_to_comment")?.optInt("count", 0) ?: 0,
             viewOrPlayCount = gql.optInt("video_view_count", 0),
+            isVideo = vidUrl.isNotBlank() || gql.optBoolean("is_video", false),
+            videoUrl = vidUrl,
         )
+    }
+
+    internal fun extractBestVideoUrl(mediaObj: JSONObject): String {
+        val versions = mediaObj.optJSONArray("video_versions")
+        val directUrl = versions?.optJSONObject(0)?.optString("url").orEmpty()
+        if (directUrl.isNotBlank()) return directUrl
+
+        val gqlUrl = mediaObj.optString("video_url")
+        if (gqlUrl.isNotBlank()) return gqlUrl
+
+        val carousel = mediaObj.optJSONArray("carousel_media")
+        if (carousel != null) {
+            for (i in 0 until carousel.length()) {
+                val item = carousel.optJSONObject(i) ?: continue
+                val cVid = item.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url").orEmpty()
+                    .ifBlank { item.optString("video_url") }
+                if (cVid.isNotBlank()) return cVid
+            }
+        }
+        return ""
     }
 
     internal fun extractBestThumbnail(mediaObj: JSONObject): String {
@@ -1005,6 +1146,7 @@ class InstagramApiClient(appContext: Context? = null) {
                 "شروع استخراج لایک کامنت‌ها برای $totalTargets کامنت دارای لایک",
             )
             var rateLimitHitDuringCommentLikes = false
+            var webViewFallbackAttempts = 0
             for ((idx, targetComment) in sortedTargets.withIndex()) {
                 if (rateLimitHitDuringCommentLikes) break
                 currentCoroutineContext().ensureActive()
@@ -1017,17 +1159,63 @@ class InstagramApiClient(appContext: Context? = null) {
                 val seenLikeCursors = HashSet<String>()
                 var likePage = 0
                 var fetchedUsersForThisComment = 0
+                val shortSnippet = targetComment.text.take(40).let {
+                    if (targetComment.text.length > 40) "$it…" else it
+                }
+
+                fun absorbCommentLiker(uid: String, username: String, fullName: String, pic: String, verified: Boolean) {
+                    val safeUid = uid.ifBlank { username }
+                    if (safeUid.isBlank()) return
+                    val added = addRecord(
+                        ExtractedRecord(
+                            uniqueKey = "comment_like_${targetComment.itemId}_$safeUid",
+                            kind = ExtractedItemKind.COMMENT_LIKE,
+                            itemId = safeUid,
+                            parentCommentId = targetComment.itemId,
+                            targetCommentId = targetComment.itemId,
+                            userId = uid,
+                            username = username,
+                            fullName = fullName,
+                            profilePicUrl = pic,
+                            isVerified = verified,
+                            text = "لایک کامنت @${targetComment.username}: «$shortSnippet»",
+                            createdAtUtc = targetComment.createdAtUtc,
+                            likeCount = 0,
+                            replyCount = 0,
+                            referenceUrl = InstagramUrlParser.buildCommentLikeReference(
+                                parsedUrl.postType,
+                                parsedUrl.shortcode,
+                                targetComment.itemId,
+                                safeUid,
+                            ),
+                        ),
+                    )
+                    if (added) {
+                        commentLikeCount++
+                        fetchedUsersForThisComment++
+                    }
+                }
+
                 do {
                     currentCoroutineContext().ensureActive()
-                    val candidateHosts = listOf("www.instagram.com", "i.instagram.com")
-                    var likersJson: JSONObject? = null
-                    for (host in candidateHosts) {
-                        val likersUrl = buildString {
-                            append("https://$host/api/v1/comments/${targetComment.itemId}/likers/")
-                            if (!maxId.isNullOrBlank()) {
-                                append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
-                            }
+                    val restUrls = buildList {
+                        for (host in listOf("www.instagram.com", "i.instagram.com")) {
+                            add(
+                                buildString {
+                                    append("https://$host/api/v1/comments/${targetComment.itemId}/likers/")
+                                    if (!maxId.isNullOrBlank()) {
+                                        append("?max_id=").append(URLEncoder.encode(maxId, "UTF-8"))
+                                    }
+                                },
+                            )
                         }
+                        if (likePage == 0) {
+                            add("https://www.instagram.com/api/v1/comments/${targetComment.itemId}/comment_likers/")
+                            add("https://i.instagram.com/api/v1/comments/${targetComment.itemId}/comment_likers/")
+                        }
+                    }
+                    var likersJson: JSONObject? = null
+                    for (likersUrl in restUrls) {
                         likersJson = try {
                             executeJsonGet(likersUrl, account)
                         } catch (e: CancellationException) {
@@ -1039,8 +1227,8 @@ class InstagramApiClient(appContext: Context? = null) {
                         } catch (e: Exception) {
                             AppLogger.warn(
                                 "CommentLikes",
-                                "تلاش ناموفق $host برای لایک کامنت ${targetComment.itemId}",
-                                e.message.orEmpty(),
+                                "تلاش ناموفق برای لایک کامنت ${targetComment.itemId}",
+                                "${shortUrlForLog(likersUrl)} | ${e.message.orEmpty()}",
                             )
                             null
                         }
@@ -1051,29 +1239,101 @@ class InstagramApiClient(appContext: Context? = null) {
                     }
                     if (rateLimitHitDuringCommentLikes) break
 
-                    // GraphQL fallback on page 1 if REST likers endpoints returned empty despite likeCount > 0
+                    // GraphQL fallback with WebView retry + pagination
                     if ((likersJson == null || (likersJson.optJSONArray("users")?.length() ?: 0) == 0) &&
-                        likePage == 0 && targetComment.likeCount > 0
+                        targetComment.likeCount > 0
                     ) {
+                        var gqlAfter: String? = if (likePage == 0) null else maxId
                         val vars = JSONObject().apply {
                             put("comment_id", targetComment.itemId)
                             put("first", 50)
+                            if (!gqlAfter.isNullOrBlank()) put("after", gqlAfter)
                         }.toString()
                         val gqlUrl = "https://www.instagram.com/graphql/query/?query_hash=5f0b1f6281e72053cbc07909c8d154ae&variables=" +
                             URLEncoder.encode(vars, "UTF-8")
-                        val gqlResp = runCatching {
-                            executeJsonGet(gqlUrl, account)
-                        }.getOrNull()
-                        val edges = gqlResp?.optJSONObject("data")
-                            ?.optJSONObject("comment")
-                            ?.optJSONObject("edge_liked_by")
-                            ?.optJSONArray("edges")
+                        var gqlResp = runCatching { executeJsonGet(gqlUrl, account) }.getOrNull()
+                        var likedByObj = gqlResp?.optJSONObject("data")?.optJSONObject("comment")?.optJSONObject("edge_liked_by")
+                        var edges = likedByObj?.optJSONArray("edges")
+                        if ((edges == null || edges.length() == 0) && webViewBridge != null) {
+                            val wvDirect = runCatching {
+                                webViewBridge.fetch(
+                                    url = gqlUrl,
+                                    method = "GET",
+                                    cookieHeader = account.sessionCookie,
+                                    csrfToken = account.csrfToken,
+                                    wwwClaim = effectiveClaim(account.sessionCookie, account.wwwClaim),
+                                    referer = parsedUrl.canonicalPostUrl,
+                                    userAgent = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT },
+                                )
+                            }.getOrNull()
+                            if (wvDirect != null && wvDirect.status in 200..299) {
+                                gqlResp = runCatching { JSONObject(wvDirect.body) }.getOrNull()
+                                likedByObj = gqlResp?.optJSONObject("data")?.optJSONObject("comment")?.optJSONObject("edge_liked_by")
+                                edges = likedByObj?.optJSONArray("edges")
+                            }
+                        }
                         if (edges != null && edges.length() > 0) {
                             val synthUsers = JSONArray()
                             for (eIdx in 0 until edges.length()) {
                                 edges.optJSONObject(eIdx)?.optJSONObject("node")?.let { synthUsers.put(it) }
                             }
-                            likersJson = JSONObject().put("users", synthUsers)
+                            val pageInfo = likedByObj?.optJSONObject("page_info")
+                            val hasNext = pageInfo?.optBoolean("has_next_page", false) == true
+                            val endCursor = pageInfo?.optString("end_cursor").orEmpty()
+                            likersJson = JSONObject().put("users", synthUsers).apply {
+                                if (hasNext && endCursor.isNotBlank()) put("next_max_id", endCursor)
+                            }
+                        }
+                    }
+
+                    // Live Chromium WebView fallback: open comment permalink and click "likes" count dialog
+                    if ((likersJson == null || (likersJson.optJSONArray("users")?.length() ?: 0) == 0) &&
+                        likePage == 0 &&
+                        targetComment.likeCount > 0 &&
+                        webViewBridge != null &&
+                        webViewFallbackAttempts < 8
+                    ) {
+                        webViewFallbackAttempts++
+                        val wvRes = runCatching {
+                            webViewBridge.fetchCommentLikersViaWebUi(
+                                commentUrl = targetComment.referenceUrl,
+                                commentId = targetComment.itemId,
+                                commentUsername = targetComment.username,
+                                cookieHeader = account.sessionCookie,
+                                userAgent = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT },
+                            )
+                        }.getOrNull()
+                        if (wvRes != null) {
+                            wvRes.capturedPayloads.forEach { rawPayload ->
+                                val pObj = runCatching { JSONObject(rawPayload) }.getOrNull()
+                                val arr = pObj?.optJSONArray("users")
+                                    ?: pObj?.optJSONObject("data")?.optJSONObject("comment")?.optJSONObject("edge_liked_by")?.optJSONArray("edges")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val node = arr.optJSONObject(i)?.let { it.optJSONObject("node") ?: it } ?: continue
+                                        val uid = node.optString("pk").ifBlank { node.optString("id") }
+                                        val uname = node.optString("username")
+                                        if (uname.isNotBlank()) {
+                                            absorbCommentLiker(
+                                                uid = uid,
+                                                username = uname,
+                                                fullName = node.optString("full_name"),
+                                                pic = node.optString("profile_pic_url"),
+                                                verified = node.optBoolean("is_verified", false),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            wvRes.users.forEach { domUser ->
+                                absorbCommentLiker(
+                                    uid = domUser.userId,
+                                    username = domUser.username,
+                                    fullName = domUser.fullName,
+                                    pic = domUser.profilePicUrl,
+                                    verified = false,
+                                )
+                            }
                         }
                     }
 
@@ -1085,39 +1345,14 @@ class InstagramApiClient(appContext: Context? = null) {
                     for (i in 0 until users.length()) {
                         val user = users.optJSONObject(i) ?: continue
                         val uid = user.optString("pk").ifBlank { user.optString("id") }
-                        if (uid.isBlank()) continue
                         val username = user.optString("username")
-                        val shortSnippet = targetComment.text.take(40).let {
-                            if (targetComment.text.length > 40) "$it…" else it
-                        }
-                        val added = addRecord(
-                            ExtractedRecord(
-                                uniqueKey = "comment_like_${targetComment.itemId}_$uid",
-                                kind = ExtractedItemKind.COMMENT_LIKE,
-                                itemId = uid,
-                                parentCommentId = targetComment.itemId,
-                                targetCommentId = targetComment.itemId,
-                                userId = uid,
-                                username = username,
-                                fullName = user.optString("full_name"),
-                                profilePicUrl = user.optString("profile_pic_url"),
-                                isVerified = user.optBoolean("is_verified", false),
-                                text = "لایک کامنت @${targetComment.username}: «$shortSnippet»",
-                                createdAtUtc = targetComment.createdAtUtc,
-                                likeCount = 0,
-                                replyCount = 0,
-                                referenceUrl = InstagramUrlParser.buildCommentLikeReference(
-                                    parsedUrl.postType,
-                                    parsedUrl.shortcode,
-                                    targetComment.itemId,
-                                    uid,
-                                ),
-                            ),
+                        absorbCommentLiker(
+                            uid = uid,
+                            username = username,
+                            fullName = user.optString("full_name"),
+                            pic = user.optString("profile_pic_url"),
+                            verified = user.optBoolean("is_verified", false),
                         )
-                        if (added) {
-                            commentLikeCount++
-                            fetchedUsersForThisComment++
-                        }
                     }
                     onSnapshotUpdated(records.toList())
                     val nextMax = likersJson.optString("next_max_id").takeIf {
@@ -1137,8 +1372,17 @@ class InstagramApiClient(appContext: Context? = null) {
                     "محدودیت سرعت اینستاگرام در دریافت لایک کامنت‌ها اعمال شد. چند دقیقه بعد تلاش کنید.",
                 )
             }
+            if (extractionType == ExtractionType.COMMENT_LIKES_ONLY && commentLikeCount == 0 && records.isEmpty()) {
+                AppLogger.warn("CommentLikes", "اینستاگرام لیست لایک‌کنندگان کامنت‌های این پست را برنگرداند")
+                throw InstagramApiException(
+                    "برای ${commentTargetsForLikes.size} کامنت دارای لایک، اینستاگرام اجازه دسترسی به لیست لایک‌کنندگان کامنت را نداد یا لیست مخفی است.",
+                )
+            }
         } else if (extractionType.includesCommentLikes) {
             AppLogger.info("CommentLikes", "کامنتی با لایک بیشتر از ۰ در این پست یافت نشد یا محدود شده است")
+            if (extractionType == ExtractionType.COMMENT_LIKES_ONLY) {
+                throw InstagramApiException("هیچ کامنتی با لایک بیشتر از صفر در این پست یافت نشد.")
+            }
         }
 
         AppLogger.success(
@@ -1429,56 +1673,52 @@ class InstagramApiClient(appContext: Context? = null) {
             }
             .build()
 
-        val response = try {
-            client.newCall(request).execute()
+        val outcome = try {
+            executeWithManualRedirects(request, cookieHeader, maxHops = 5)
         } catch (e: IOException) {
             throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
         }
 
-        return response.use { resp ->
-            val finalPath = resp.request.url.encodedPath
-            if (finalPath.contains("accounts/login", ignoreCase = true)) {
-                throw InstagramSessionExpiredException("نشست اینستاگرام معتبر نیست. لطفاً دوباره وارد شوید.")
-            }
-            if (resp.code !in 200..299) {
-                return@use null
-            }
-            val html = resp.body?.string().orEmpty()
-            if (html.isBlank()) return@use null
-
-            val capturedCookies = parseSetCookieMap(resp.headers("Set-Cookie"))
-            val setCookieCsrf = capturedCookies["csrftoken"]
-            val htmlCsrf = Regex("\"csrf_token\"\\s*:\\s*\"([^\"]+)\"")
-                .find(html)?.groupValues?.getOrNull(1)
-            val csrf = setCookieCsrf ?: htmlCsrf
-
-            val viewerId = Regex("\"(?:viewerId|actorID)\"\\s*:\\s*\"(\\d+)\"")
-                .find(html)?.groupValues?.getOrNull(1)
-
-            val viewerBlock = Regex("PolarisViewer.{0,800}", RegexOption.DOT_MATCHES_ALL)
-                .find(html)?.value ?: html
-            val username = Regex("\"username\"\\s*:\\s*\"([A-Za-z0-9._]+)\"")
-                .find(viewerBlock)?.groupValues?.getOrNull(1)
-            val fullName = Regex("\"full_name\"\\s*:\\s*\"([^\"]*)\"")
-                .find(viewerBlock)?.groupValues?.getOrNull(1)
-                ?.let { decodeJsonEscapes(it) }
-            val profilePic = Regex("\"profile_pic_url\"\\s*:\\s*\"([^\"]+)\"")
-                .find(viewerBlock)?.groupValues?.getOrNull(1)
-                ?.replace("\\/", "/")
-
-            if (viewerId.isNullOrBlank() && username.isNullOrBlank()) {
-                return@use null
-            }
-
-            HtmlViewerSession(
-                userId = viewerId,
-                username = username,
-                fullName = fullName,
-                profilePicUrl = profilePic,
-                csrfToken = csrf,
-                capturedCookies = capturedCookies,
-            )
+        if (outcome.redirectedToLoginOrChallenge) {
+            throw InstagramSessionExpiredException("نشست اینستاگرام معتبر نیست. لطفاً دوباره وارد شوید.")
         }
+        if (outcome.code !in 200..299 || outcome.body.isBlank()) {
+            return null
+        }
+        val html = outcome.body
+        val capturedCookies = outcome.capturedCookies
+        val setCookieCsrf = capturedCookies["csrftoken"]
+        val htmlCsrf = Regex("\"csrf_token\"\\s*:\\s*\"([^\"]+)\"")
+            .find(html)?.groupValues?.getOrNull(1)
+        val csrf = setCookieCsrf ?: htmlCsrf
+
+        val viewerId = Regex("\"(?:viewerId|actorID)\"\\s*:\\s*\"(\\d+)\"")
+            .find(html)?.groupValues?.getOrNull(1)
+            ?.takeIf { it != "0" }
+
+        val viewerBlock = Regex("PolarisViewer.{0,800}", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.value ?: html
+        val username = Regex("\"username\"\\s*:\\s*\"([A-Za-z0-9._]+)\"")
+            .find(viewerBlock)?.groupValues?.getOrNull(1)
+        val fullName = Regex("\"full_name\"\\s*:\\s*\"([^\"]*)\"")
+            .find(viewerBlock)?.groupValues?.getOrNull(1)
+            ?.let { decodeJsonEscapes(it) }
+        val profilePic = Regex("\"profile_pic_url\"\\s*:\\s*\"([^\"]+)\"")
+            .find(viewerBlock)?.groupValues?.getOrNull(1)
+            ?.replace("\\/", "/")
+
+        if (viewerId.isNullOrBlank() && username.isNullOrBlank()) {
+            return null
+        }
+
+        return HtmlViewerSession(
+            userId = viewerId,
+            username = username,
+            fullName = fullName,
+            profilePicUrl = profilePic,
+            csrfToken = csrf,
+            capturedCookies = capturedCookies,
+        )
     }
 
     private fun parseSetCookieMap(headers: List<String>): Map<String, String> {
@@ -1513,7 +1753,8 @@ class InstagramApiClient(appContext: Context? = null) {
                 userAgent = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT },
                 wwwClaim = account.wwwClaim.ifBlank { "0" },
             )
-            resp.json.has("user")
+            val userObj = resp.json.optJSONObject("user")
+            userObj != null && (userObj.optString("pk").isNotBlank() || userObj.optString("username").isNotBlank())
         }.getOrNull()
         if (viaApi == true) {
             AppLogger.info("Auth", "بررسی سلامت نشست: سشن @${account.username} همچنان فعال است")
@@ -1521,16 +1762,21 @@ class InstagramApiClient(appContext: Context? = null) {
         }
 
         val snap = runCatching {
-            fetchHtmlSnapshotWithFallback("https://www.instagram.com/accounts/edit/", account)
+            fetchHtmlSnapshotWithFallback("https://www.instagram.com/accounts/edit/", account, preferWebView = webViewBridge != null)
         }.getOrNull()
         if (snap != null) {
-            val onLoginWall = snap.finalUrl.contains("accounts/login", ignoreCase = true)
-            val hasViewer = snap.viewerId.isNotBlank() || snap.viewerUsername.isNotBlank()
-            val valid = !onLoginWall && (hasViewer || snap.jsonScripts.isNotEmpty())
+            val onLoginWall = snap.finalUrl.contains("accounts/login", ignoreCase = true) ||
+                snap.finalUrl.contains("/challenge", ignoreCase = true) ||
+                snap.title.contains("Login", ignoreCase = true) ||
+                snap.renderedBodyText.contains("Sign up for Instagram", ignoreCase = true)
+            val validViewerId = snap.viewerId.isNotBlank() && snap.viewerId != "0" && snap.viewerId.all(Char::isDigit)
+            val validViewerName = snap.viewerUsername.isNotBlank() &&
+                !snap.viewerUsername.equals("null", ignoreCase = true)
+            val valid = !onLoginWall && (validViewerId || validViewerName)
             AppLogger.info(
                 "Auth",
                 if (valid) "نشست @${account.username} فعال تشخیص داده شد" else "نشست @${account.username} منقضی شده است",
-                "finalUrl=${snap.finalUrl}, viewerId=${snap.viewerId}",
+                "finalUrl=${snap.finalUrl}, viewerId=${snap.viewerId}, viewerUser=${snap.viewerUsername}",
             )
             return@withContext valid
         }
@@ -1542,7 +1788,7 @@ class InstagramApiClient(appContext: Context? = null) {
         if (desc.contains("Followers", ignoreCase = true) || desc.contains("فالوور")) {
             return true
         }
-        val hasViewer = snap.viewerId.isNotBlank() && snap.viewerUsername.isNotBlank()
+        val hasViewer = snap.viewerId.isNotBlank() && snap.viewerId != "0" && snap.viewerUsername.isNotBlank()
         val hasDomainScript = snap.jsonScripts.any { raw ->
             raw.contains("edge_followed_by", ignoreCase = true) ||
                 raw.contains("follower_count", ignoreCase = true) ||
@@ -1612,6 +1858,7 @@ class InstagramApiClient(appContext: Context? = null) {
             ogDescription = metaVal("property", "og:description"),
             description = metaVal("name", "description"),
             ogImage = metaVal("property", "og:image"),
+            ogVideo = metaVal("property", "og:video:secure_url").ifBlank { metaVal("property", "og:video") },
             viewerId = viewerId,
             viewerUsername = viewerUsername,
             jsonScripts = scripts,
@@ -1642,13 +1889,17 @@ class InstagramApiClient(appContext: Context? = null) {
                 if (cookieHeader.isNotBlank()) header("Cookie", cookieHeader)
             }
             .build()
-        val resp = try {
-            client.newCall(request).execute()
+        val outcome = try {
+            executeWithManualRedirects(request, cookieHeader, maxHops = 5)
         } catch (e: IOException) {
             AppLogger.warn("HTTP", "خطای شبکه در دریافت صفحه", "${shortUrlForLog(url)}: ${e.localizedMessage}")
             throw InstagramApiException("خطا در اتصال به اینترنت: ${e.localizedMessage ?: "بررسی شبکه"}")
         }
-        return resp.use { it.code to (it.body?.string().orEmpty()) }
+        return if (outcome.redirectedToLoginOrChallenge) {
+            outcome.code to "accounts/login"
+        } else {
+            outcome.code to outcome.body
+        }
     }
 
     internal suspend fun executeJsonGet(

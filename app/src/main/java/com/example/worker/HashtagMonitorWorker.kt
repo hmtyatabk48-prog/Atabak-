@@ -29,16 +29,21 @@ object HashtagMonitorScheduler {
     private const val IMMEDIATE_WORK_NAME = "instacomment_hashtag_monitor_now"
 
     fun scheduleEvery2Hours(context: Context) {
+        scheduleWithConfig(context, com.example.domain.model.RssRefreshConfig())
+    }
+
+    fun scheduleWithConfig(context: Context, config: com.example.domain.model.RssRefreshConfig) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
-        val request = PeriodicWorkRequestBuilder<HashtagMonitorWorker>(2, TimeUnit.HOURS)
+        val intervalMinutes = (config.intervalMillis() / 60_000L).coerceAtLeast(15L)
+        val request = PeriodicWorkRequestBuilder<HashtagMonitorWorker>(intervalMinutes, TimeUnit.MINUTES)
             .setConstraints(constraints)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
             .build()
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
             PERIODIC_WORK_NAME,
-            ExistingPeriodicWorkPolicy.KEEP,
+            ExistingPeriodicWorkPolicy.UPDATE,
             request,
         )
     }
@@ -100,15 +105,21 @@ class HashtagMonitorWorker(
                 if (telegramConfig.isEnabled && telegramConfig.isConfigured && newlyDiscovered.isNotEmpty()) {
                     for (post in newlyDiscovered.take(10)) {
                         val msg = formatTelegramHashtagAlert(post)
-                        val sent = runCatching {
+                        val sendRes = runCatching {
                             extendedApi.sendTelegramMessage(
                                 botToken = telegramConfig.botToken,
                                 chatId = telegramConfig.adminChatId,
                                 text = msg,
                             )
-                        }.isSuccess
-                        if (sent) {
+                        }
+                        if (sendRes.isSuccess) {
                             automationRepo.markPostSentToTelegram(post.id)
+                        } else {
+                            AppLogger.error(
+                                "Telegram",
+                                "خطای ارسال پست #${tag.tagName} به تلگرام در پس‌زمینه",
+                                sendRes.exceptionOrNull()?.message.orEmpty(),
+                            )
                         }
                         delay(1100L)
                     }
@@ -118,7 +129,6 @@ class HashtagMonitorWorker(
                 return Result.success()
             } catch (e: Exception) {
                 AppLogger.warn("Worker", "خطای موقت در پایش #${tag.tagName}", e.message.orEmpty())
-                // Retry gracefully on transient errors
                 if (runAttemptCount < 2) return Result.retry()
             }
             if (idx < activeTags.lastIndex) {

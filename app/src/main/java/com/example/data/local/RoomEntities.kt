@@ -73,6 +73,8 @@ data class PairedDmPartnerEntity(
     val lastMessageAtMillis: Long = 0L,
     val verifiedAtMillis: Long = 0L,
     val baselinePostKeys: String = "",
+    val welcomeDmSent: Boolean = false,
+    val dmDeliveryError: String = "",
 )
 
 @Entity(
@@ -94,6 +96,8 @@ data class ExtractionQueueEntity(
     val errorMessage: String?,
     val createdAtMillis: Long,
     val completedAtMillis: Long?,
+    val sourceThreadId: String = "",
+    val dmReplySent: Boolean = false,
 )
 
 @Entity(tableName = "monitored_hashtags")

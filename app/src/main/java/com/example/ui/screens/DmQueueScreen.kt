@@ -108,6 +108,7 @@ fun DmQueueScreen(
     onPairSubmit: () -> Unit,
     onConfirmPartner: (PairedDmPartner) -> Unit,
     onResendCode: (PairedDmPartner) -> Unit = {},
+    onResendWelcomeDm: (PairedDmPartner) -> Unit = {},
     onDeletePartner: (String) -> Unit,
     onScanInbox: () -> Unit,
     onManualPostUrlChange: (String) -> Unit,
@@ -447,6 +448,7 @@ fun DmQueueScreen(
                             },
                             onConfirm = { onConfirmPartner(partner) },
                             onResend = { onResendCode(partner) },
+                            onResendWelcomeDm = { onResendWelcomeDm(partner) },
                             onDelete = { onDeletePartner(partner.userId) },
                         )
                     }
@@ -676,6 +678,7 @@ private fun PairedPartnerCard(
     onOpenDm: () -> Unit,
     onConfirm: () -> Unit,
     onResend: () -> Unit,
+    onResendWelcomeDm: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Surface(
@@ -793,6 +796,48 @@ private fun PairedPartnerCard(
                 }
             }
 
+            if (partner.dmDeliveryError.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "خطای ارسال دایرکت: ${partner.dmDeliveryError}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+
+            if (partner.isVerified && partner.welcomeDmSent) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = EmeraldConnected.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = EmeraldConnected,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "پیام «صفحه شما تأیید شد» به دایرکت ارسال شده است",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldConnected,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -802,16 +847,16 @@ private fun PairedPartnerCard(
                     onClick = onOpenDm,
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                 ) {
                     Text("باز کردن دایرکت", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (!partner.dmSent) {
+                if (!partner.dmSent || !partner.isVerified) {
                     FilledTonalButton(
                         onClick = onResend,
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Send,
@@ -819,7 +864,25 @@ private fun PairedPartnerCard(
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("ارسال خودکار کد", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("ارسال مجدد کد تأیید", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (partner.isVerified && !partner.welcomeDmSent) {
+                    FilledTonalButton(
+                        onClick = onResendWelcomeDm,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("resend_welcome_dm_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("ارسال مجدد پیام تأیید / خوش‌آمدگویی", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 if (!partner.isVerified) {
@@ -828,7 +891,7 @@ private fun PairedPartnerCard(
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = EmeraldConnected),
-                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MarkChatRead,
@@ -914,6 +977,32 @@ private fun QueueItemCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                 )
+            }
+
+            if (item.status == QueueItemStatus.COMPLETED && item.dmReplySent) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = EmeraldConnected.copy(alpha = 0.14f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = EmeraldConnected,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "پاسخ «استخراج شد» روی پست ارسال شد",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldConnected,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
 
             Row(

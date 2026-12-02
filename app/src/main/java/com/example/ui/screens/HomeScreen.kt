@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.History
@@ -85,6 +86,7 @@ fun HomeScreen(
     onOpenInfoGather: () -> Unit,
     onOpenDmQueue: () -> Unit,
     onOpenHashtagMonitor: () -> Unit,
+    onOpenExtractedPosts: () -> Unit = {},
     onOpenAccounts: () -> Unit,
     onOpenLogs: () -> Unit = {},
     onOpenBatch: (String) -> Unit,
@@ -239,11 +241,19 @@ fun HomeScreen(
                         )
                         SecondaryToolCard(
                             title = "مانیتورینگ هشتگ (RSS Feed)",
-                            subtitle = "ساخت فید RSS هشتگ، بروزرسانی هر ۲ ساعت و ارسال پست‌های جدید به ربات تلگرام",
+                            subtitle = "ساخت فید RSS آنلاین، زمان‌بندی دلخواه بروزرسانی و ارسال به ربات تلگرام",
                             icon = Icons.Rounded.RssFeed,
                             accent = AmberAccent,
                             onClick = onOpenHashtagMonitor,
                             modifier = Modifier.testTag("home_hashtag_monitor_card"),
+                        )
+                        SecondaryToolCard(
+                            title = "پست‌های استخراج‌شده (${recentBatches.size})",
+                            subtitle = "گالری پست‌ها و ریلزهای استخراج‌شده با پخش ویدیو و مشاهده تصویر داخل برنامه",
+                            icon = Icons.Rounded.Collections,
+                            accent = CoralPrimary,
+                            onClick = onOpenExtractedPosts,
+                            modifier = Modifier.testTag("home_extracted_posts_card"),
                         )
                         SecondaryToolCard(
                             title = if (logErrorCount > 0) "لاگر و گزارش خطاها ($logErrorCount خطا)" else "لاگر و گزارش خطاها",

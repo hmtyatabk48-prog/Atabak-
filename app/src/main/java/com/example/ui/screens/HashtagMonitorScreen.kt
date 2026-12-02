@@ -99,7 +99,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class)
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.FilterChip
+import com.example.domain.model.RefreshIntervalUnit
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun HashtagMonitorScreen(
     state: HashtagMonitorUiState,
@@ -113,6 +121,9 @@ fun HashtagMonitorScreen(
     onToggleActive: (MonitoredHashtag) -> Unit,
     onDeleteTag: (String) -> Unit,
     onRefreshNow: () -> Unit,
+    onRefreshAmountChange: (String) -> Unit = {},
+    onRefreshUnitChange: (RefreshIntervalUnit) -> Unit = {},
+    onApplyRefreshConfig: () -> Unit = {},
     onTelegramTokenChange: (String) -> Unit,
     onTelegramChatIdChange: (String) -> Unit,
     onTelegramEnabledChange: (Boolean) -> Unit,
@@ -181,7 +192,7 @@ fun HashtagMonitorScreen(
                             style = MaterialTheme.typography.titleLarge,
                         )
                         Text(
-                            text = "بروزرسانی خودکار هر ۲ ساعت + اطلاع‌رسانی تلگرام",
+                            text = "بروزرسانی خودکار ${state.appliedRefreshLabel} + RSS آنلاین + تلگرام",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -371,7 +382,7 @@ fun HashtagMonitorScreen(
                                                     modifier = Modifier.size(18.dp),
                                                 )
                                                 Spacer(modifier = Modifier.width(6.dp))
-                                                Text("تأیید، ساخت RSS Feed و مانیتورینگ هر ۲ ساعت")
+                                                Text("تأیید، ساخت RSS Feed و مانیتورینگ (${state.appliedRefreshLabel})")
                                             }
                                         }
                                     }
@@ -399,6 +410,168 @@ fun HashtagMonitorScreen(
                                                     }
                                                 },
                                             )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Refresh Schedule & Live Online RSS Card
+                item(key = "refresh_and_live_rss_card") {
+                    Surface(
+                        shape = RoundedCornerShape(22.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 2.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Schedule,
+                                    contentDescription = null,
+                                    tint = EmeraldConnected,
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = "زمان‌بندی بروزرسانی و RSS آنلاین",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = "وضعیت فعلی: ${state.appliedRefreshLabel}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldConnected,
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    OutlinedTextField(
+                                        value = state.refreshAmountInput,
+                                        onValueChange = onRefreshAmountChange,
+                                        label = { Text("بازه") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .width(96.dp)
+                                            .testTag("rss_refresh_amount_input"),
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    RefreshIntervalUnit.entries.forEach { unit ->
+                                        FilterChip(
+                                            selected = state.refreshUnit == unit,
+                                            onClick = { onRefreshUnitChange(unit) },
+                                            label = { Text(unit.labelFa) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Button(
+                                onClick = onApplyRefreshConfig,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldConnected),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("apply_refresh_schedule_button"),
+                            ) {
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("اعمال و ذخیره زمان‌بندی")
+                            }
+
+                            if (state.rssServerFeedUrl.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = IndigoSecondary.copy(alpha = 0.08f),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Public,
+                                                contentDescription = null,
+                                                tint = IndigoSecondary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "لینک آنلاین و زنده فید RSS:",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = IndigoSecondary,
+                                            )
+                                        }
+                                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                            Text(
+                                                text = state.rssServerFeedUrl,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = PlusJakartaFontFamily,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            if (!state.rssServerLanUrl.isNullOrBlank()) {
+                                                Text(
+                                                    text = "شبکه وای‌فای: ${state.rssServerLanUrl}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = PlusJakartaFontFamily,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    clipboard.setText(AnnotatedString(state.rssServerFeedUrl))
+                                                    Toast.makeText(context, "لینک زنده XML کپی شد", Toast.LENGTH_SHORT).show()
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("کپی لینک XML", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    val targetUrl = state.rssServerLiveHtmlUrl.ifBlank { state.rssServerFeedUrl }
+                                                    runCatching {
+                                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                                    }
+                                                },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .defaultMinSize(minHeight = 48.dp),
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("صفحه زنده RSS", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
                                         }
                                     }
                                 }
@@ -469,6 +642,21 @@ fun HashtagMonitorScreen(
                                 )
                             }
 
+                            AnimatedVisibility(visible = !state.telegramLastError.isNullOrBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "خطای ارسال تلگرام: ${state.telegramLastError.orEmpty()}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(10.dp),
+                                    )
+                                }
+                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -477,7 +665,9 @@ fun HashtagMonitorScreen(
                                     onClick = { onSaveAndTestTelegram(false) },
                                     enabled = !state.isTestingTelegram,
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp),
                                 ) {
                                     Text("ذخیره تنظیمات")
                                 }
@@ -486,7 +676,9 @@ fun HashtagMonitorScreen(
                                     enabled = !state.isTestingTelegram,
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = IndigoSecondary),
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp),
                                 ) {
                                     if (state.isTestingTelegram) {
                                         CircularProgressIndicator(
@@ -614,12 +806,41 @@ fun HashtagMonitorScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (state.rssServerFeedUrl.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = IndigoSecondary.copy(alpha = 0.1f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(state.rssServerFeedUrl))
+                                    Toast.makeText(context, "لینک زنده RSS کپی شد", Toast.LENGTH_SHORT).show()
+                                },
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "لینک آنلاین XML (برای کپی لمس کنید):",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = IndigoSecondary,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Text(
+                                        text = state.rssServerFeedUrl,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = PlusJakartaFontFamily,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 260.dp)
+                            .heightIn(max = 240.dp)
                             .verticalScroll(rememberScrollState()),
                     ) {
                         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {

@@ -93,6 +93,7 @@ import coil.compose.AsyncImage
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
+import com.example.domain.model.PostMetadata
 import com.example.ui.components.PostMetadataCard
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
@@ -166,6 +167,7 @@ fun ResultsTableScreen(
     onToggleParentCollapsed: (String) -> Unit,
     onInspectInSearch: (String) -> Unit,
     onInspectProfile: (String) -> Unit,
+    onRefreshMedia: suspend (ExtractionBatch) -> PostMetadata? = { it.postMetadata },
     onNavigateBack: () -> Unit,
 ) {
     BackHandler { onNavigateBack() }
@@ -177,6 +179,7 @@ fun ResultsTableScreen(
     var selectedRecord by remember { mutableStateOf<ExtractedRecord?>(null) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showPostMetaBanner by remember { mutableStateOf(false) }
+    var showMediaViewerDialog by remember { mutableStateOf(false) }
     var pendingSaveFormat by remember { mutableStateOf(ExportFormat.XLSX) }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -396,8 +399,18 @@ fun ResultsTableScreen(
                             clipboard.setText(AnnotatedString(url))
                             Toast.makeText(context, "لینک پست کپی شد", Toast.LENGTH_SHORT).show()
                         },
+                        onWatchMedia = { showMediaViewerDialog = true },
                     )
                 }
+            }
+
+            if (showMediaViewerDialog) {
+                PostMediaViewerDialog(
+                    batch = batch,
+                    onRefreshMedia = onRefreshMedia,
+                    onOpenResults = null,
+                    onDismiss = { showMediaViewerDialog = false },
+                )
             }
 
             // Filter & Sort Controls

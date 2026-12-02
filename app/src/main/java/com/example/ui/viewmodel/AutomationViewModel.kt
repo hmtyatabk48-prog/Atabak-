@@ -7,6 +7,8 @@ import com.example.data.local.AppDatabase
 import com.example.data.local.AutomationRepository
 import com.example.data.local.ExtractionHistoryRepository
 import com.example.data.local.SessionRepository
+import com.example.data.remote.DmSendResult
+import com.example.data.remote.DmSharedPostMessage
 import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.InstagramExtendedApiClient
 import com.example.data.remote.InstagramRateLimitException
@@ -18,10 +20,15 @@ import com.example.domain.model.InstagramAccount
 import com.example.domain.model.MonitoredHashtag
 import com.example.domain.model.PairedDmPartner
 import com.example.domain.model.QueueItemStatus
+import com.example.domain.model.RefreshIntervalUnit
+import com.example.domain.model.RssRefreshConfig
 import com.example.domain.model.TelegramConfig
 import com.example.util.AppLogger
 import com.example.util.AppNotifier
+import com.example.util.DmBaselineTracker
+import com.example.util.InstagramProfileTextParser
 import com.example.util.InstagramUrlParser
+import com.example.util.LocalRssHttpServer
 import com.example.util.RssFeedExporter
 import com.example.worker.DmQueueMonitorScheduler
 import com.example.worker.HashtagMonitorScheduler
@@ -68,10 +75,17 @@ data class HashtagMonitorUiState(
     val previewPosts: List<HashtagPost> = emptyList(),
     val selectedRssTag: String? = null,
     val rssXmlPreview: String = "",
+    val refreshAmountInput: String = "2",
+    val refreshUnit: RefreshIntervalUnit = RefreshIntervalUnit.HOURS,
+    val appliedRefreshLabel: String = "هر ۲ ساعت",
+    val rssServerFeedUrl: String = "",
+    val rssServerLiveHtmlUrl: String = "",
+    val rssServerLanUrl: String? = null,
     val botTokenInput: String = "",
     val adminChatIdInput: String = "",
     val telegramEnabled: Boolean = false,
     val isTestingTelegram: Boolean = false,
+    val telegramLastError: String? = null,
     val error: String? = null,
     val statusMessage: String? = null,
 )
@@ -90,6 +104,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     private val automationRepo = AutomationRepository(application, dao)
     private val coreApi = InstagramApiClient(application)
     private val extendedApi = InstagramExtendedApiClient(coreApi)
+    private val localRssServer = LocalRssHttpServer(automationRepo)
 
     val dmPartners: StateFlow<List<PairedDmPartner>> = automationRepo.dmPartnersFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -106,6 +121,9 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
     val telegramConfig: StateFlow<TelegramConfig> = automationRepo.telegramConfigFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TelegramConfig())
 
+    val rssRefreshConfig: StateFlow<RssRefreshConfig> = automationRepo.rssRefreshConfigFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), RssRefreshConfig())
+
     private val _dmUiState = MutableStateFlow(DmQueueUiState())
     val dmUiState: StateFlow<DmQueueUiState> = _dmUiState.asStateFlow()
 
@@ -117,13 +135,16 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
     private var queueProcessorJob: Job? = null
     private var dmAutoPollingJob: Job? = null
+    private var rssAutoRefreshJob: Job? = null
 
     init {
         viewModelScope.launch {
             automationRepo.resetStuckRunningQueueItems()
             val cfg = automationRepo.getTelegramConfig()
+            val refreshCfg = automationRepo.getRssRefreshConfig()
             val savedMode = automationRepo.getQueueExtractionType()
             val savedLatestDm = automationRepo.latestDmMessageFlow.first()
+            localRssServer.startIfNeeded()
             _dmUiState.update {
                 it.copy(
                     selectedExtractionType = savedMode,
@@ -135,11 +156,18 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     botTokenInput = cfg.botToken,
                     adminChatIdInput = cfg.adminChatId,
                     telegramEnabled = cfg.isEnabled,
+                    refreshAmountInput = refreshCfg.safeAmount.toString(),
+                    refreshUnit = refreshCfg.unit,
+                    appliedRefreshLabel = refreshCfg.formatFa(),
+                    rssServerFeedUrl = localRssServer.getFeedXmlUrl(null),
+                    rssServerLiveHtmlUrl = localRssServer.getLiveHtmlUrl(null),
+                    rssServerLanUrl = localRssServer.getLanXmlUrl(null),
                 )
             }
             val activeTags = automationRepo.getActiveMonitoredHashtags()
             if (activeTags.isNotEmpty()) {
-                HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+                HashtagMonitorScheduler.scheduleWithConfig(getApplication(), refreshCfg)
+                ensureRssAutoRefreshRunning()
             }
             val partners = automationRepo.getAllDmPartners()
             if (partners.isNotEmpty() || automationRepo.getNextPendingQueueItem() != null) {
@@ -149,11 +177,16 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    override fun onCleared() {
+        super.onCleared()
+        localRssServer.stop()
+    }
+
     private fun ensureInAppDmPollingRunning() {
         if (dmAutoPollingJob?.isActive == true) return
         dmAutoPollingJob = viewModelScope.launch {
             while (isActive) {
-                delay(25_000L)
+                delay(15_000L)
                 val partners = automationRepo.getAllDmPartners()
                 val account = requireActiveAccount()
                 if (partners.isNotEmpty() &&
@@ -162,8 +195,40 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     !_dmUiState.value.isQueueRunning &&
                     !_dmUiState.value.isPairing
                 ) {
-                    runCatching {
+                    try {
                         performDmInboxScan(account = account, autoStartQueue = true, silent = true)
+                    } catch (_: InstagramSessionExpiredException) {
+                        AppLogger.warn("DMQueue", "توقف پایش خودکار دایرکت به دلیل انقضای نشست")
+                        break
+                    } catch (_: CancellationException) {
+                        break
+                    } catch (_: Exception) {
+                        // Continue next poll cycle
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ensureRssAutoRefreshRunning() {
+        rssAutoRefreshJob?.cancel()
+        rssAutoRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                val cfg = automationRepo.getRssRefreshConfig()
+                delay(cfg.intervalMillis())
+                val activeTags = automationRepo.getActiveMonitoredHashtags()
+                val account = requireActiveAccount()
+                if (activeTags.isEmpty()) break
+                if (account != null && !_hashtagUiState.value.isRefreshingAll && !_hashtagUiState.value.isSearchingTag) {
+                    try {
+                        performMonitoredHashtagsRefresh(account = account, silent = true)
+                    } catch (_: InstagramSessionExpiredException) {
+                        AppLogger.warn("Hashtag", "توقف بروزرسانی خودکار هشتگ به دلیل انقضای نشست")
+                        break
+                    } catch (_: CancellationException) {
+                        break
+                    } catch (_: Exception) {
+                        // Next interval will retry
                     }
                 }
             }
@@ -191,21 +256,35 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    private fun belongsToPartner(msg: DmSharedPostMessage, partner: PairedDmPartner): Boolean {
+        val partnerUsername = partner.username.lowercase()
+        return (partner.userId.isNotBlank() && msg.senderUserId == partner.userId) ||
+            msg.senderUsername.equals(partnerUsername, ignoreCase = true) ||
+            (partner.threadId.isNotBlank() && msg.threadId == partner.threadId) ||
+            (msg.threadId.startsWith("web_") && msg.threadId.removePrefix("web_").equals(partnerUsername, ignoreCase = true))
+    }
+
     private suspend fun sendApprovalConfirmationDm(
         partner: PairedDmPartner,
         account: InstagramAccount,
-    ): Pair<Boolean, String> {
-        val approvalMsg = "✅ صفحه شما (@${partner.username}) تأیید شد. از این پس هر پستی که در دایرکت ارسال کنید به صورت خودکار استخراج و اعلان آن ارسال می‌شود."
-        val res = runCatching {
+    ): DmSendResult {
+        val approvalMsg = "✅ صفحه شما (@${partner.username}) تأیید شد. از این پس هر پستی که در دایرکت ارسال کنید به صورت خودکار استخراج و به شما اطلاع داده می‌شود."
+        return runCatching {
             extendedApi.sendDirectMessageToUser(
                 targetUserId = partner.userId,
                 messageText = approvalMsg,
                 account = account,
                 targetUsername = partner.username,
                 existingThreadHint = partner.threadId,
+                maxAttempts = 3,
             )
-        }.getOrNull()
-        return (res?.sent == true) to (res?.threadId.orEmpty().ifBlank { partner.threadId })
+        }.getOrElse { e ->
+            DmSendResult(
+                sent = false,
+                threadId = partner.threadId,
+                noteFa = e.message ?: "خطا در ارسال پیام تأیید / خوش‌آمدگویی",
+            )
+        }
     }
 
     fun pairUsernamesFromInput() {
@@ -229,19 +308,25 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             var addedCount = 0
             var dmSentCount = 0
             val failures = mutableListOf<String>()
+            val dmWarnings = mutableListOf<String>()
 
             for ((idx, token) in tokens.withIndex()) {
                 try {
                     val profile = extendedApi.fetchUserProfile(token, account)
                     val code = "IC-${Random.nextInt(100000, 999999)}"
-                    val dmText = "کد اتصال هوشمند اینستاکامینت: $code\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
+                    val dmText = "کد اتصال هوشمند اینستاکامینت: $code\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا ارسال کنید."
                     val sendRes = extendedApi.sendDirectMessageToUser(
                         targetUserId = profile.userId,
                         messageText = dmText,
                         account = account,
                         targetUsername = profile.username,
+                        maxAttempts = 3,
                     )
-                    if (sendRes.sent) dmSentCount++
+                    if (sendRes.sent) {
+                        dmSentCount++
+                    } else if (sendRes.noteFa.isNotBlank()) {
+                        dmWarnings.add("@${profile.username}: ${sendRes.noteFa}")
+                    }
 
                     automationRepo.upsertDmPartner(
                         PairedDmPartner(
@@ -255,6 +340,10 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                             threadId = sendRes.threadId,
                             lastSeenItemId = "",
                             createdAtMillis = System.currentTimeMillis(),
+                            verifiedAtMillis = 0L,
+                            baselinePostKeys = "",
+                            welcomeDmSent = false,
+                            dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
                         ),
                     )
                     addedCount++
@@ -275,17 +364,18 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
             val banner = when {
                 addedCount > 0 && dmSentCount == addedCount ->
-                    "$addedCount حساب ثبت شد و کد تأیید به دایرکت آن‌ها ارسال گردید."
+                    "$addedCount حساب ثبت شد و کد تأیید در دایرکت آن‌ها ارسال گردید."
                 addedCount > 0 ->
-                    "$addedCount حساب ثبت شد (ارسال خودکار برای $dmSentCount مورد انجام شد؛ برای بقیه کد را کپی و در پیوی بفرستید)."
+                    "$addedCount حساب ثبت شد (ارسال خودکار برای $dmSentCount مورد انجام شد؛ برای بقیه می‌توانید دکمه «ارسال مجدد کد» را بزنید یا کد را دستی بفرستید)."
                 else -> null
             }
+            val combinedErrors = (failures + dmWarnings).joinToString("\n").ifBlank { null }
             _dmUiState.update {
                 it.copy(
                     isPairing = false,
                     usernamesInput = if (addedCount > 0 && failures.isEmpty()) "" else it.usernamesInput,
                     statusBanner = banner,
-                    error = if (failures.isNotEmpty()) failures.joinToString("\n") else null,
+                    error = combinedErrors,
                 )
             }
         }
@@ -293,26 +383,138 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
     fun confirmPartnerVerified(partner: PairedDmPartner) {
         viewModelScope.launch {
-            val verifiedPartner = partner.copy(isVerified = true)
-            automationRepo.upsertDmPartner(verifiedPartner)
+            _dmUiState.update { it.copy(isPairing = true, error = null) }
+            val account = requireActiveAccount()
+            var basePartner = partner
+            val now = System.currentTimeMillis()
+
+            // Snapshot pre-approval thread posts so historical posts are NEVER enqueued
+            if (account != null) {
+                val preScan = runCatching {
+                    extendedApi.scanDmInbox(account, listOf(partner))
+                }.getOrNull()
+                if (preScan != null) {
+                    val partnerUsernameLower = partner.username.lowercase()
+                    val matchedTid = preScan.threadUsersByThreadId.entries
+                        .firstOrNull { (_, ids) -> partner.userId.isNotBlank() && partner.userId in ids }
+                        ?.key
+                        ?: preScan.threadUsernamesByThreadId.entries
+                            .firstOrNull { (_, names) -> partnerUsernameLower in names }
+                            ?.key
+                        ?: partner.threadId
+
+                    if (matchedTid.isNotBlank() &&
+                        (!matchedTid.startsWith("web_") || basePartner.threadId.isBlank())
+                    ) {
+                        basePartner = basePartner.copy(threadId = matchedTid)
+                    }
+                    val existingPosts = preScan.sharedPosts.filter { belongsToPartner(it, basePartner) }
+                    val scannedThread = matchedTid.isNotBlank() && (
+                        matchedTid in preScan.threadMessagesByThreadId ||
+                            matchedTid in preScan.threadUsersByThreadId ||
+                            matchedTid in preScan.threadUsernamesByThreadId ||
+                            existingPosts.isNotEmpty()
+                        )
+                    basePartner = DmBaselineTracker.captureBaseline(
+                        partner = basePartner,
+                        currentThreadPosts = existingPosts,
+                        scanSucceededForThread = scannedThread,
+                        verifiedAtMillis = now,
+                    )
+                } else {
+                    basePartner = basePartner.copy(
+                        isVerified = true,
+                        verifiedAtMillis = if (basePartner.verifiedAtMillis > 0L) basePartner.verifiedAtMillis else now,
+                    )
+                }
+            } else {
+                basePartner = basePartner.copy(
+                    isVerified = true,
+                    verifiedAtMillis = if (basePartner.verifiedAtMillis > 0L) basePartner.verifiedAtMillis else now,
+                )
+            }
+
+            automationRepo.upsertDmPartner(basePartner)
             DmQueueMonitorScheduler.schedulePeriodic(getApplication())
             ensureInAppDmPollingRunning()
 
-            val account = requireActiveAccount()
             var dmNote = ""
             if (account != null) {
-                val (sent, tid) = sendApprovalConfirmationDm(verifiedPartner, account)
-                if (tid.isNotBlank() && tid != verifiedPartner.threadId) {
-                    automationRepo.upsertDmPartner(verifiedPartner.copy(threadId = tid))
-                }
-                dmNote = if (sent) {
-                    " و پیام «صفحه شما تأیید شد» به دایرکت ارسال گردید"
+                val sendRes = sendApprovalConfirmationDm(basePartner, account)
+                val updatedTid = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                    ?: basePartner.threadId
+                val updatedPartner = basePartner.copy(
+                    threadId = updatedTid,
+                    welcomeDmSent = sendRes.sent,
+                    dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
+                )
+                automationRepo.upsertDmPartner(updatedPartner)
+                if (sendRes.sent) {
+                    dmNote = " و پیام «صفحه شما تأیید شد» به دایرکت ارسال گردید"
+                    _dmUiState.update {
+                        it.copy(
+                            isPairing = false,
+                            statusBanner = "اتصال @${partner.username} تأیید شد$dmNote. از این به بعد هر پستی بفرستد استخراج می‌شود.",
+                            error = null,
+                        )
+                    }
                 } else {
-                    " (پیام تأیید در دایرکت با خطا مواجه شد)"
+                    dmNote = " (ارسال پیام خوش‌آمدگویی با خطا مواجه شد؛ از دکمه ارسال مجدد استفاده کنید)"
+                    _dmUiState.update {
+                        it.copy(
+                            isPairing = false,
+                            statusBanner = "اتصال @${partner.username} تأیید شد (پست‌های قبلی نادیده گرفته شدند).",
+                            error = "پیام تأیید/خوش‌آمدگویی ارسال نشد: ${sendRes.noteFa}",
+                        )
+                    }
                 }
+            } else {
+                _dmUiState.update { it.copy(isPairing = false) }
             }
             _events.emit(AutomationUiEvent.ShowMessage("اتصال @${partner.username} تأیید شد$dmNote"))
-            scanDmInboxAndEnqueue(autoStartQueue = true)
+            if (account != null) {
+                performDmInboxScan(account = account, autoStartQueue = true, silent = true)
+            }
+        }
+    }
+
+    fun resendWelcomeConfirmationDm(partner: PairedDmPartner) {
+        viewModelScope.launch {
+            val account = requireActiveAccount()
+            if (account == null) {
+                _dmUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+                return@launch
+            }
+            _dmUiState.update { it.copy(isPairing = true, error = null) }
+            try {
+                val sendRes = sendApprovalConfirmationDm(partner, account)
+                val nextTid = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                    ?: partner.threadId
+                automationRepo.upsertDmPartner(
+                    partner.copy(
+                        threadId = nextTid,
+                        welcomeDmSent = sendRes.sent,
+                        dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
+                    ),
+                )
+                _dmUiState.update {
+                    it.copy(
+                        isPairing = false,
+                        statusBanner = if (sendRes.sent) {
+                            "پیام تأیید / خوش‌آمدگویی با موفقیت برای @${partner.username} ارسال شد."
+                        } else {
+                            null
+                        },
+                        error = if (sendRes.sent) null else "خطا در ارسال مجدد پیام تأیید: ${sendRes.noteFa}",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _dmUiState.update {
+                    it.copy(isPairing = false, error = e.message ?: "خطا در ارسال پیام تأیید")
+                }
+            }
         }
     }
 
@@ -325,18 +527,20 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             }
             _dmUiState.update { it.copy(isPairing = true, error = null) }
             try {
-                val dmText = "کد اتصال هوشمند اینستاکامینت: ${partner.pairingCode}\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا پست را ارسال کنید."
+                val dmText = "کد اتصال هوشمند اینستاکامینت: ${partner.pairingCode}\nبرای فعال‌سازی استخراج خودکار، این کد را در چت تأیید یا ارسال کنید."
                 val sendRes = extendedApi.sendDirectMessageToUser(
                     targetUserId = partner.userId,
                     messageText = dmText,
                     account = account,
                     targetUsername = partner.username,
                     existingThreadHint = partner.threadId,
+                    maxAttempts = 3,
                 )
                 automationRepo.upsertDmPartner(
                     partner.copy(
                         dmSent = partner.dmSent || sendRes.sent,
                         threadId = sendRes.threadId.ifBlank { partner.threadId },
+                        dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
                     ),
                 )
                 _dmUiState.update {
@@ -345,8 +549,9 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                         statusBanner = if (sendRes.sent) {
                             "کد تأیید برای @${partner.username} در دایرکت ارسال شد."
                         } else {
-                            sendRes.noteFa
+                            null
                         },
+                        error = if (sendRes.sent) null else sendRes.noteFa,
                     )
                 }
             } catch (e: CancellationException) {
@@ -405,7 +610,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 var nextPartner = partner
                 val partnerUsernameLower = partner.username.lowercase()
                 val matchingThreadId = inbox.threadUsersByThreadId.entries
-                    .firstOrNull { (_, userIds) -> partner.userId in userIds }
+                    .firstOrNull { (_, userIds) -> partner.userId.isNotBlank() && partner.userId in userIds }
                     ?.key
                     ?: inbox.threadUsernamesByThreadId.entries
                         .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
@@ -434,12 +639,25 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                             (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
                     }
                     if (codeMatched) {
-                        nextPartner = nextPartner.copy(isVerified = true)
+                        val existingPosts = inbox.sharedPosts.filter { belongsToPartner(it, nextPartner) }
+                        val threadScanned = matchingThreadId in inbox.threadMessagesByThreadId ||
+                            matchingThreadId in inbox.threadUsersByThreadId ||
+                            matchingThreadId in inbox.threadUsernamesByThreadId ||
+                            existingPosts.isNotEmpty()
+                        nextPartner = DmBaselineTracker.captureBaseline(
+                            partner = nextPartner,
+                            currentThreadPosts = existingPosts,
+                            scanSucceededForThread = threadScanned,
+                            verifiedAtMillis = System.currentTimeMillis(),
+                        )
                         verifiedNow++
-                        val (_, approvalTid) = sendApprovalConfirmationDm(nextPartner, account)
-                        if (approvalTid.isNotBlank() && !approvalTid.startsWith("web_")) {
-                            nextPartner = nextPartner.copy(threadId = approvalTid)
-                        }
+                        val approvalRes = sendApprovalConfirmationDm(nextPartner, account)
+                        val cleanTid = approvalRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                        nextPartner = nextPartner.copy(
+                            threadId = cleanTid ?: nextPartner.threadId,
+                            welcomeDmSent = approvalRes.sent,
+                            dmDeliveryError = if (approvalRes.sent) "" else approvalRes.noteFa,
+                        )
                         AppNotifier.notifyPartnerAutoVerified(
                             context = getApplication(),
                             username = nextPartner.username,
@@ -453,31 +671,33 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 nextPartner
             }
 
-            val verifiedById = updatedPartners.filter { it.isVerified && it.userId.isNotBlank() }.associateBy { it.userId }
-            val verifiedByUsername = updatedPartners.filter { it.isVerified }
-                .associateBy { it.username.lowercase() }
-            val verifiedByThread = updatedPartners.filter { it.isVerified && it.threadId.isNotBlank() }
-                .associateBy { it.threadId }
-
             val extractionType = _dmUiState.value.selectedExtractionType
             var enqueued = 0
-            inbox.sharedPosts.forEach { msg ->
-                val matchedPartner = verifiedById[msg.senderUserId]
-                    ?: verifiedByUsername[msg.senderUsername.lowercase()]
-                    ?: verifiedByThread[msg.threadId]
-                    ?: if (msg.threadId.startsWith("web_")) {
-                        verifiedByUsername[msg.threadId.removePrefix("web_").lowercase()]
-                    } else {
-                        null
-                    }
-                if (matchedPartner != null) {
+            updatedPartners.filter { it.isVerified }.forEach { partner ->
+                val partnerPosts = inbox.sharedPosts.filter { belongsToPartner(it, partner) }
+                val threadScanned = partner.threadId.isNotBlank() && (
+                    partner.threadId in inbox.threadMessagesByThreadId ||
+                        partner.threadId in inbox.threadUsersByThreadId ||
+                        partner.threadId in inbox.threadUsernamesByThreadId ||
+                        partnerPosts.isNotEmpty()
+                    )
+                val delta = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+                    partner = partner,
+                    currentThreadPosts = partnerPosts,
+                    scanSucceededForThread = threadScanned,
+                )
+                if (delta.updatedPartner != partner) {
+                    automationRepo.upsertDmPartner(delta.updatedPartner)
+                }
+                delta.newPostsToEnqueue.forEach { msg ->
+                    val tid = msg.threadId.ifBlank { partner.threadId }
                     val inserted = automationRepo.enqueuePostIgnoreDuplicate(
                         ExtractionQueueItem(
                             queueId = UUID.randomUUID().toString(),
                             postUrl = msg.parsedUrl.canonicalPostUrl,
                             postType = msg.parsedUrl.postType,
                             shortcode = msg.parsedUrl.shortcode,
-                            sourceUsername = matchedPartner.username,
+                            sourceUsername = partner.username,
                             dmItemId = msg.dmItemId,
                             extractionType = extractionType,
                             status = QueueItemStatus.PENDING,
@@ -485,13 +705,15 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                             errorMessage = null,
                             createdAtMillis = System.currentTimeMillis(),
                             completedAtMillis = null,
+                            sourceThreadId = tid,
+                            dmReplySent = false,
                         ),
                     )
                     if (inserted) {
                         enqueued++
                         AppNotifier.notifyDmPostEnqueued(
                             context = getApplication(),
-                            username = matchedPartner.username,
+                            username = partner.username,
                             shortcode = msg.parsedUrl.shortcode,
                         )
                     }
@@ -558,6 +780,8 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     errorMessage = null,
                     createdAtMillis = System.currentTimeMillis(),
                     completedAtMillis = null,
+                    sourceThreadId = "",
+                    dmReplySent = false,
                 ),
             )
             _dmUiState.update {
@@ -622,12 +846,45 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                             onSnapshotUpdated = {},
                         )
                         historyRepository.saveBatch(batch)
+
+                        // Reply directly on the original DM post confirming extraction completed
+                        var replied = false
+                        val partner = automationRepo.getAllDmPartners().firstOrNull { p ->
+                            p.username.equals(next.sourceUsername, ignoreCase = true) ||
+                                (next.sourceThreadId.isNotBlank() && p.threadId == next.sourceThreadId)
+                        }
+                        if (partner != null) {
+                            val replyText = "✅ استخراج شد\n" +
+                                "پست: ${next.postUrl}\n" +
+                                "کامنت: ${batch.totalComments} • پاسخ: ${batch.totalReplies} • لایک پست: ${batch.totalPostLikes}"
+                            val replyRes = runCatching {
+                                extendedApi.sendDirectMessageToUser(
+                                    targetUserId = partner.userId,
+                                    messageText = replyText,
+                                    account = account,
+                                    targetUsername = partner.username,
+                                    existingThreadHint = next.sourceThreadId.ifBlank { partner.threadId },
+                                    repliedToItemId = next.dmItemId,
+                                    maxAttempts = 3,
+                                )
+                            }.getOrNull()
+                            replied = replyRes?.sent == true
+                            if (!replied && replyRes != null) {
+                                AppLogger.warn(
+                                    "DMQueue",
+                                    "ارسال ریپلای «استخراج شد» برای @${partner.username} ناموفق بود",
+                                    replyRes.noteFa,
+                                )
+                            }
+                        }
+
                         automationRepo.updateQueueItem(
                             next.copy(
                                 status = QueueItemStatus.COMPLETED,
                                 resultBatchId = batch.batchId,
                                 errorMessage = null,
                                 completedAtMillis = System.currentTimeMillis(),
+                                dmReplySent = replied,
                             ),
                         )
                         AppNotifier.notifyQueueItemCompleted(
@@ -679,6 +936,16 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 }
             } finally {
                 _dmUiState.update { it.copy(isQueueRunning = false, activeQueueStatusText = "") }
+                // Immediately check if new DMs arrived while the queue was extracting
+                viewModelScope.launch {
+                    val freshAccount = requireActiveAccount() ?: return@launch
+                    val hasPartners = automationRepo.getAllDmPartners().isNotEmpty()
+                    if (hasPartners && !_dmUiState.value.isScanningInbox && !_dmUiState.value.isQueueRunning) {
+                        runCatching {
+                            performDmInboxScan(account = freshAccount, autoStartQueue = true, silent = true)
+                        }
+                    }
+                }
             }
         }
     }
@@ -719,10 +986,52 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         _hashtagUiState.update { it.copy(searchInput = value, error = null) }
     }
 
+    fun updateRefreshAmountInput(value: String) {
+        val digitsOnly = InstagramProfileTextParser.normalizeDigits(value).filter { it.isDigit() }.take(3)
+        _hashtagUiState.update { it.copy(refreshAmountInput = digitsOnly, error = null) }
+    }
+
+    fun updateRefreshUnit(unit: RefreshIntervalUnit) {
+        _hashtagUiState.update { it.copy(refreshUnit = unit, error = null) }
+    }
+
+    fun applyRefreshConfig() {
+        val rawAmt = _hashtagUiState.value.refreshAmountInput.toIntOrNull() ?: 1
+        val unit = _hashtagUiState.value.refreshUnit
+        val config = RssRefreshConfig(amount = rawAmt, unit = unit)
+        viewModelScope.launch {
+            automationRepo.saveRssRefreshConfig(config)
+            if (automationRepo.getActiveMonitoredHashtags().isNotEmpty()) {
+                HashtagMonitorScheduler.scheduleWithConfig(getApplication(), config)
+                ensureRssAutoRefreshRunning()
+            }
+            val openTag = _hashtagUiState.value.selectedRssTag
+            val updatedXml = if (openTag != null) {
+                val posts = automationRepo.getPostsForHashtag(openTag)
+                RssFeedExporter.toRssXml(
+                    tagName = openTag,
+                    posts = posts,
+                    refreshIntervalLabel = config.formatFa(),
+                    ttlMinutes = (config.intervalMillis() / 60_000L).toInt().coerceAtLeast(1),
+                )
+            } else {
+                _hashtagUiState.value.rssXmlPreview
+            }
+            _hashtagUiState.update {
+                it.copy(
+                    refreshAmountInput = config.safeAmount.toString(),
+                    appliedRefreshLabel = config.formatFa(),
+                    rssXmlPreview = updatedXml,
+                    statusMessage = "زمان‌بندی بروزرسانی خودکار RSS روی ${config.formatFa()} تنظیم و ذخیره شد.",
+                )
+            }
+        }
+    }
+
     fun searchHashtagPreview() {
         val cleanTag = InstagramUrlParser.normalizeHashtag(_hashtagUiState.value.searchInput)
         if (cleanTag.isBlank()) {
-            _hashtagUiState.update { it.copy(error = "لطفاً نام هشتگ را وارد کنید (مثلاً تهران یا ai).") }
+            _hashtagUiState.update { it.copy(error = "لطفاً نام هشتگ را وارد کنید (مثلاً تهران یا مشهدی).") }
             return
         }
         viewModelScope.launch {
@@ -753,7 +1062,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                             res.totalMediaCount > 0L && res.posts.isNotEmpty() ->
                                 "کل پست‌های #$cleanTag: $totalStr پست • ${res.posts.size} پست نمونه استخراج شد."
                             res.totalMediaCount > 0L ->
-                                "هشتگ #$cleanTag پیدا شد (کل پست‌های ثبت‌شده: $totalStr پست). برای دریافت خودکار پست‌های جدید، RSS و مانیتورینگ ۲ ساعته را فعال کنید."
+                                "هشتگ #$cleanTag پیدا شد (کل پست‌های ثبت‌شده: $totalStr پست). برای دریافت پست‌های جدید، RSS و مانیتورینگ خودکار را فعال کنید."
                             else ->
                                 "پستی برای #$cleanTag یافت نشد"
                         },
@@ -795,8 +1104,16 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     hashtagMediaCount = totalMediaCount,
                 ),
             )
-            HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
-            val xml = RssFeedExporter.toRssXml(tag, stored)
+            val refreshCfg = automationRepo.getRssRefreshConfig()
+            HashtagMonitorScheduler.scheduleWithConfig(getApplication(), refreshCfg)
+            ensureRssAutoRefreshRunning()
+            localRssServer.startIfNeeded()
+            val xml = RssFeedExporter.toRssXml(
+                tagName = tag,
+                posts = stored,
+                refreshIntervalLabel = refreshCfg.formatFa(),
+                ttlMinutes = (refreshCfg.intervalMillis() / 60_000L).toInt().coerceAtLeast(1),
+            )
             _hashtagUiState.update {
                 it.copy(
                     searchInput = "",
@@ -805,7 +1122,10 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     previewPosts = emptyList(),
                     selectedRssTag = tag,
                     rssXmlPreview = xml,
-                    statusMessage = "مانیتورینگ #$tag فعال شد (بروزرسانی خودکار هر ۲ ساعت + فید RSS آماده شد).",
+                    rssServerFeedUrl = localRssServer.getFeedXmlUrl(tag),
+                    rssServerLiveHtmlUrl = localRssServer.getLiveHtmlUrl(tag),
+                    rssServerLanUrl = localRssServer.getLanXmlUrl(tag),
+                    statusMessage = "مانیتورینگ #$tag و لینک آنلاین RSS فعال شد (بروزرسانی ${refreshCfg.formatFa()}).",
                 )
             }
         }
@@ -813,13 +1133,26 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
     fun openRssForTag(tagName: String) {
         viewModelScope.launch {
+            val refreshCfg = automationRepo.getRssRefreshConfig()
             val posts = withContext(Dispatchers.IO) {
                 automationRepo.markTagPostsSeen(tagName)
                 automationRepo.getPostsForHashtag(tagName)
             }
-            val xml = RssFeedExporter.toRssXml(tagName, posts)
+            localRssServer.startIfNeeded()
+            val xml = RssFeedExporter.toRssXml(
+                tagName = tagName,
+                posts = posts,
+                refreshIntervalLabel = refreshCfg.formatFa(),
+                ttlMinutes = (refreshCfg.intervalMillis() / 60_000L).toInt().coerceAtLeast(1),
+            )
             _hashtagUiState.update {
-                it.copy(selectedRssTag = tagName, rssXmlPreview = xml)
+                it.copy(
+                    selectedRssTag = tagName,
+                    rssXmlPreview = xml,
+                    rssServerFeedUrl = localRssServer.getFeedXmlUrl(tagName),
+                    rssServerLiveHtmlUrl = localRssServer.getLiveHtmlUrl(tagName),
+                    rssServerLanUrl = localRssServer.getLanXmlUrl(tagName),
+                )
             }
         }
     }
@@ -834,8 +1167,11 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             automationRepo.upsertMonitoredHashtag(next)
             val anyActive = automationRepo.getActiveMonitoredHashtags().isNotEmpty()
             if (anyActive) {
-                HashtagMonitorScheduler.scheduleEvery2Hours(getApplication())
+                val cfg = automationRepo.getRssRefreshConfig()
+                HashtagMonitorScheduler.scheduleWithConfig(getApplication(), cfg)
+                ensureRssAutoRefreshRunning()
             } else {
+                rssAutoRefreshJob?.cancel()
                 HashtagMonitorScheduler.cancelPeriodic(getApplication())
             }
         }
@@ -848,6 +1184,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 closeRssPreview()
             }
             if (automationRepo.getActiveMonitoredHashtags().isEmpty()) {
+                rssAutoRefreshJob?.cancel()
                 HashtagMonitorScheduler.cancelPeriodic(getApplication())
             }
         }
@@ -860,68 +1197,100 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 _hashtagUiState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
                 return@launch
             }
-            val activeTags = automationRepo.getActiveMonitoredHashtags()
-            if (activeTags.isEmpty()) {
+            performMonitoredHashtagsRefresh(account = account, silent = false)
+        }
+    }
+
+    private suspend fun performMonitoredHashtagsRefresh(
+        account: InstagramAccount,
+        silent: Boolean,
+    ) {
+        val activeTags = automationRepo.getActiveMonitoredHashtags()
+        if (activeTags.isEmpty()) {
+            if (!silent) {
                 _hashtagUiState.update { it.copy(error = "هشتگ فعالی برای بروزرسانی ثبت نشده است.") }
-                return@launch
             }
-            _hashtagUiState.update { it.copy(isRefreshingAll = true, error = null) }
-            var newPostsTotal = 0
-            var telegramSentTotal = 0
-            val tgConfig = automationRepo.getTelegramConfig()
+            return
+        }
+        if (!silent) {
+            _hashtagUiState.update { it.copy(isRefreshingAll = true, error = null, telegramLastError = null) }
+        }
+        var newPostsTotal = 0
+        var telegramSentTotal = 0
+        var lastTgError: String? = null
+        val tgConfig = automationRepo.getTelegramConfig()
+        val refreshCfg = automationRepo.getRssRefreshConfig()
 
-            try {
-                for ((idx, tag) in activeTags.withIndex()) {
-                    val searchRes = extendedApi.searchHashtagDetails(tag.tagName, account)
-                    val newly = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, searchRes.posts)
-                    newPostsTotal += newly.size
-                    val allStored = automationRepo.getPostsForHashtag(tag.tagName)
-                    automationRepo.upsertMonitoredHashtag(
-                        tag.copy(
-                            lastCheckedMillis = System.currentTimeMillis(),
-                            totalPostsFound = allStored.size,
-                            hashtagMediaCount = maxOf(tag.hashtagMediaCount, searchRes.totalMediaCount),
-                        ),
-                    )
-                    if (tgConfig.isEnabled && tgConfig.isConfigured && newly.isNotEmpty()) {
-                        for (post in newly.take(10)) {
-                            val ok = runCatching {
-                                extendedApi.sendTelegramMessage(
-                                    botToken = tgConfig.botToken,
-                                    chatId = tgConfig.adminChatId,
-                                    text = com.example.worker.HashtagMonitorWorker.formatTelegramHashtagAlert(post),
-                                )
-                            }.isSuccess
-                            if (ok) {
-                                automationRepo.markPostSentToTelegram(post.id)
-                                telegramSentTotal++
-                            }
-                            delay(900L)
+        try {
+            for ((idx, tag) in activeTags.withIndex()) {
+                val searchRes = extendedApi.searchHashtagDetails(tag.tagName, account)
+                val newly = automationRepo.saveDiscoveredHashtagPosts(tag.tagName, searchRes.posts)
+                newPostsTotal += newly.size
+                val allStored = automationRepo.getPostsForHashtag(tag.tagName)
+                automationRepo.upsertMonitoredHashtag(
+                    tag.copy(
+                        lastCheckedMillis = System.currentTimeMillis(),
+                        totalPostsFound = allStored.size,
+                        hashtagMediaCount = maxOf(tag.hashtagMediaCount, searchRes.totalMediaCount),
+                    ),
+                )
+                if (tgConfig.isEnabled && tgConfig.isConfigured && newly.isNotEmpty()) {
+                    for (post in newly.take(10)) {
+                        val sendRes = runCatching {
+                            extendedApi.sendTelegramMessage(
+                                botToken = tgConfig.botToken,
+                                chatId = tgConfig.adminChatId,
+                                text = com.example.worker.HashtagMonitorWorker.formatTelegramHashtagAlert(post),
+                            )
                         }
+                        if (sendRes.isSuccess) {
+                            automationRepo.markPostSentToTelegram(post.id)
+                            telegramSentTotal++
+                        } else {
+                            lastTgError = sendRes.exceptionOrNull()?.message ?: "خطا در ارسال به تلگرام"
+                        }
+                        delay(900L)
                     }
-                    if (idx < activeTags.lastIndex) delay(3500L)
                 }
+                if (idx < activeTags.lastIndex) delay(3500L)
+            }
 
-                // Refresh currently opened RSS preview if any
-                _hashtagUiState.value.selectedRssTag?.let { openTag ->
-                    val posts = automationRepo.getPostsForHashtag(openTag)
-                    _hashtagUiState.update { it.copy(rssXmlPreview = RssFeedExporter.toRssXml(openTag, posts)) }
-                }
-
+            _hashtagUiState.value.selectedRssTag?.let { openTag ->
+                val posts = automationRepo.getPostsForHashtag(openTag)
                 _hashtagUiState.update {
                     it.copy(
-                        isRefreshingAll = false,
-                        statusMessage = "بروزرسانی انجام شد: $newPostsTotal پست جدید شناسایی شد" +
-                            if (telegramSentTotal > 0) " و $telegramSentTotal پیام به تلگرام ارسال شد." else ".",
+                        rssXmlPreview = RssFeedExporter.toRssXml(
+                            tagName = openTag,
+                            posts = posts,
+                            refreshIntervalLabel = refreshCfg.formatFa(),
+                            ttlMinutes = (refreshCfg.intervalMillis() / 60_000L).toInt().coerceAtLeast(1),
+                        ),
                     )
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                AppLogger.error("Hashtag", "خطا در بروزرسانی هشتگ‌ها", e.message.orEmpty())
+            }
+
+            _hashtagUiState.update {
+                it.copy(
+                    isRefreshingAll = false,
+                    telegramLastError = lastTgError,
+                    statusMessage = if (!silent || newPostsTotal > 0 || telegramSentTotal > 0) {
+                        "بروزرسانی انجام شد: $newPostsTotal پست جدید شناسایی شد" +
+                            if (telegramSentTotal > 0) " و $telegramSentTotal پیام به تلگرام ارسال شد." else "."
+                    } else {
+                        it.statusMessage
+                    },
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.error("Hashtag", "خطا در بروزرسانی هشتگ‌ها", e.message.orEmpty())
+            if (!silent) {
                 _hashtagUiState.update {
                     it.copy(isRefreshingAll = false, error = e.message ?: "خطا در بروزرسانی هشتگ‌ها")
                 }
+            } else if (e is InstagramSessionExpiredException) {
+                throw e
             }
         }
     }
@@ -933,25 +1302,27 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 adminChatIdInput = chatId ?: state.adminChatIdInput,
                 telegramEnabled = enabled ?: state.telegramEnabled,
                 error = null,
+                telegramLastError = null,
             )
         }
     }
 
     fun saveAndTestTelegram(sendTestMessage: Boolean) {
         val state = _hashtagUiState.value
-        val token = state.botTokenInput.trim()
-        val chatId = state.adminChatIdInput.trim()
+        val token = InstagramProfileTextParser.normalizeDigits(state.botTokenInput).trim()
+        val chatId = InstagramProfileTextParser.normalizeDigits(state.adminChatIdInput).trim()
         if (sendTestMessage && (token.isBlank() || chatId.isBlank())) {
             _hashtagUiState.update { it.copy(error = "توکن ربات تلگرام و آیدی عددی ادمین را وارد کنید.") }
             return
         }
         viewModelScope.launch {
-            _hashtagUiState.update { it.copy(isTestingTelegram = true, error = null) }
+            _hashtagUiState.update { it.copy(isTestingTelegram = true, error = null, telegramLastError = null) }
             try {
+                val enableFlag = if (sendTestMessage) true else state.telegramEnabled
                 automationRepo.saveTelegramConfig(
                     botToken = token,
                     adminChatId = chatId,
-                    isEnabled = state.telegramEnabled,
+                    isEnabled = enableFlag,
                 )
                 if (sendTestMessage) {
                     extendedApi.sendTelegramMessage(
@@ -963,12 +1334,21 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 _hashtagUiState.update {
                     it.copy(
                         isTestingTelegram = false,
-                        statusMessage = if (sendTestMessage) "پیام آزمایشی با موفقیت به ربات تلگرام ارسال و تنظیمات ذخیره شد." else "تنظیمات تلگرام ذخیره شد.",
+                        telegramEnabled = enableFlag,
+                        botTokenInput = token,
+                        adminChatIdInput = chatId,
+                        telegramLastError = null,
+                        statusMessage = if (sendTestMessage) "پیام آزمایشی با موفقیت به ربات تلگرام ارسال و ارسال خودکار فعال شد." else "تنظیمات تلگرام ذخیره شد.",
                     )
                 }
             } catch (e: Exception) {
+                val errMsg = e.message ?: "خطا در ذخیره یا تست ربات تلگرام"
                 _hashtagUiState.update {
-                    it.copy(isTestingTelegram = false, error = e.message ?: "خطا در ذخیره یا تست ربات تلگرام")
+                    it.copy(
+                        isTestingTelegram = false,
+                        telegramLastError = errMsg,
+                        error = errMsg,
+                    )
                 }
             }
         }

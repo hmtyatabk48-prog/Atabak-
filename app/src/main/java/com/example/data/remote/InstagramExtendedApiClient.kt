@@ -84,12 +84,30 @@ class InstagramExtendedApiClient(
     private val coreClient: InstagramApiClient = InstagramApiClient(),
 ) {
 
+    @Volatile
+    private var mobileDmBlockedUntilMs: Long = 0L
+
+    private fun isMobileDmHostBlocked(url: String): Boolean {
+        return url.contains("://i.instagram.com/api/v1/direct_v2/") &&
+            System.currentTimeMillis() < mobileDmBlockedUntilMs
+    }
+
+    private fun noteMobileDmHostFailure(url: String, detail: String) {
+        if (url.contains("://i.instagram.com/api/v1/direct_v2/") &&
+            (detail.contains("400") || detail.contains("403") || detail.contains("challenge") || detail.contains("login"))
+        ) {
+            mobileDmBlockedUntilMs = System.currentTimeMillis() + 30 * 60_000L
+            AppLogger.warn("DM", "مسیر موبایل i.instagram.com موقتاً مسدود است؛ استفاده مستقیم از وب و WebView به مدت ۳۰ دقیقه")
+        }
+    }
+
     private suspend fun tryGetJson(
         url: String,
         account: InstagramAccount,
         tag: String = "API",
         diagnostics: MutableList<String>? = null,
     ): JSONObject? {
+        if (isMobileDmHostBlocked(url)) return null
         return try {
             coreClient.executeJsonGet(url, account)
         } catch (e: CancellationException) {
@@ -98,6 +116,7 @@ class InstagramExtendedApiClient(
             val shortUrl = url.removePrefix("https://").take(95)
             val errMsg = e.message.orEmpty().ifBlank { e.javaClass.simpleName }
             diagnostics?.add("$shortUrl -> $errMsg")
+            noteMobileDmHostFailure(url, errMsg)
             AppLogger.warn(tag, "عدم موفقیت اندپوینت؛ تلاش با مسیر بعدی", "$shortUrl | $errMsg")
             null
         }
@@ -233,19 +252,102 @@ class InstagramExtendedApiClient(
 
         suspend fun enrichFromUserId(uid: String): Boolean {
             if (uid.isBlank()) return false
+            var gotAny = false
             val infoUrls = listOf(
                 "https://www.instagram.com/api/v1/users/$uid/info/",
                 "https://i.instagram.com/api/v1/users/$uid/info/",
+                "https://www.instagram.com/api/v1/users/$uid/full_detail_info/",
+                "https://i.instagram.com/api/v1/users/$uid/full_detail_info/",
             )
             for (url in infoUrls) {
-                val u = tryGetJson(url, account, "Profile", attemptErrors)?.optJSONObject("user")
+                val resp = tryGetJson(url, account, "Profile", attemptErrors) ?: continue
+                val u = resp.optJSONObject("user")
+                    ?: resp.optJSONObject("user_detail")?.optJSONObject("user")
                 if (u != null) {
                     absorbWebUser(u)
-                    AppLogger.success("Profile", "اطلاعات پایه از users/$uid/info دریافت شد")
-                    return true
+                    AppLogger.success("Profile", "اطلاعات پایه از users/$uid دریافت شد")
+                    gotAny = true
+                    if (username.isNotBlank() && hasRichStats()) return true
                 }
             }
-            return false
+
+            // Fallback 1: GraphQL user reel query (works reliably on web cookies to resolve username + avatar from numeric ID)
+            if (username.isBlank() || !hasRichStats()) {
+                val reelVars = URLEncoder.encode(
+                    JSONObject().apply {
+                        put("user_id", uid)
+                        put("include_chaining", false)
+                        put("include_reel", true)
+                        put("include_suggested_users", false)
+                        put("include_logged_out_extras", false)
+                        put("include_highlight_reels", false)
+                        put("include_live_status", false)
+                    }.toString(),
+                    "UTF-8",
+                )
+                val gqlReelUrl = "https://www.instagram.com/graphql/query/?query_hash=c9100bf9110dd6361671f113dd02e7d6&variables=$reelVars"
+                val gqlResp = tryGetJson(gqlReelUrl, account, "Profile", attemptErrors)
+                val reelUser = gqlResp?.optJSONObject("data")?.optJSONObject("user")?.optJSONObject("reel")?.optJSONObject("user")
+                    ?: gqlResp?.optJSONObject("data")?.optJSONObject("user")?.optJSONObject("reel")?.optJSONObject("owner")
+                    ?: gqlResp?.optJSONObject("data")?.optJSONObject("user")
+                if (reelUser != null) {
+                    absorbWebUser(reelUser)
+                    if (username.isNotBlank()) gotAny = true
+                }
+            }
+
+            // Fallback 2: User feed by numeric ID (/api/v1/feed/user/{uid}/)
+            if (username.isBlank() || !hasRichStats()) {
+                val feedUrls = listOf(
+                    "https://www.instagram.com/api/v1/feed/user/$uid/?count=12",
+                    "https://i.instagram.com/api/v1/feed/user/$uid/?count=12",
+                )
+                for (fUrl in feedUrls) {
+                    val fResp = tryGetJson(fUrl, account, "Profile", attemptErrors) ?: continue
+                    fResp.optJSONObject("user")?.let {
+                        absorbWebUser(it)
+                        gotAny = true
+                    }
+                    val firstItem = fResp.optJSONArray("items")?.optJSONObject(0)
+                    firstItem?.optJSONObject("user")?.let {
+                        absorbWebUser(it)
+                        gotAny = true
+                    }
+                    if (username.isNotBlank()) break
+                }
+            }
+
+            // Fallback 3: Legacy GraphQL user timeline query (resolves owner username from numeric ID)
+            if (username.isBlank()) {
+                val tlVars = URLEncoder.encode(
+                    JSONObject().apply {
+                        put("id", uid)
+                        put("first", 12)
+                    }.toString(),
+                    "UTF-8",
+                )
+                val tlUrl = "https://www.instagram.com/graphql/query/?query_hash=69cba40317214236af40e7efa697781d&variables=$tlVars"
+                val tlResp = tryGetJson(tlUrl, account, "Profile", attemptErrors)
+                val edges = tlResp?.optJSONObject("data")?.optJSONObject("user")
+                    ?.optJSONObject("edge_owner_to_timeline_media")?.optJSONArray("edges")
+                val ownerObj = edges?.optJSONObject(0)?.optJSONObject("node")?.optJSONObject("owner")
+                if (ownerObj != null) {
+                    absorbWebUser(ownerObj)
+                    if (username.isNotBlank()) gotAny = true
+                }
+            }
+
+            // Fallback 4: Friendships show endpoint sometimes returns screen/username or target profile hint
+            if (username.isBlank()) {
+                val relUrl = "https://www.instagram.com/api/v1/friendships/show/$uid/"
+                val relResp = tryGetJson(relUrl, account, "Profile", attemptErrors)
+                relResp?.optJSONObject("user")?.let {
+                    absorbWebUser(it)
+                    if (username.isNotBlank()) gotAny = true
+                }
+            }
+
+            return gotAny
         }
 
         suspend fun enrichFromWebProfile(uname: String): Boolean {
@@ -385,7 +487,7 @@ class InstagramExtendedApiClient(
                 if (username.isNotBlank() && !hasRichStats()) {
                     enrichFromWebViewProfilePage(username)
                 }
-                if (!fetchedFromId && username.isBlank()) {
+                if (!fetchedFromId && username.isBlank() && fullName.isBlank()) {
                     if (!coreClient.isSessionActuallyValid(account)) {
                         throw InstagramSessionExpiredException(
                             "نشست حساب اینستاگرام منقضی شده یا نیاز به ورود مجدد دارد. لطفاً دوباره متصل شوید.",
@@ -492,10 +594,14 @@ class InstagramExtendedApiClient(
             AboutAccountDetails()
         }
 
-        // If Date Joined or Former Usernames are still unavailable and we haven't clicked the profile username modal yet, do it now!
+        // If Date Joined, Former Usernames, or Account Based In are still unavailable and we haven't clicked the profile username/about modal yet, do it now!
         if (username.isNotBlank() &&
             capturedAboutDialogText.isBlank() &&
-            (aboutInfo.dateJoinedLabel == "توسط اینستاگرام منتشر نشده" || aboutInfo.formerUsernamesCountLabel == "توسط اینستاگرام منتشر نشده") &&
+            (
+                aboutInfo.dateJoinedLabel == "توسط اینستاگرام منتشر نشده" ||
+                    aboutInfo.formerUsernamesCountLabel == "توسط اینستاگرام منتشر نشده" ||
+                    aboutInfo.accountCountryLabel == "توسط اینستاگرام منتشر نشده"
+                ) &&
             coreClient.webViewBridge != null
         ) {
             enrichFromWebViewProfilePage(username, withAboutClick = true)
@@ -511,7 +617,7 @@ class InstagramExtendedApiClient(
         AppLogger.success(
             "Profile",
             "اطلاعات @$username استخراج شد",
-            "id=$userId | followers=$followers | following=$following | posts=$posts | private=$isPrivate | joined=${aboutInfo.dateJoinedLabel} | changes=${aboutInfo.formerUsernamesCountLabel}",
+            "id=$userId | followers=$followers | following=$following | posts=$posts | private=$isPrivate | joined=${aboutInfo.dateJoinedLabel} | changes=${aboutInfo.formerUsernamesCountLabel} | country=${aboutInfo.accountCountryLabel}",
         )
 
         InstagramProfileInfo(
@@ -540,7 +646,7 @@ class InstagramExtendedApiClient(
     private data class AboutAccountDetails(
         val dateJoinedLabel: String = "توسط اینستاگرام منتشر نشده",
         val formerUsernamesCountLabel: String = "توسط اینستاگرام منتشر نشده",
-        val accountCountryLabel: String = "",
+        val accountCountryLabel: String = "توسط اینستاگرام منتشر نشده",
     )
 
     private suspend fun fetchAboutAccountDetails(
@@ -565,7 +671,11 @@ class InstagramExtendedApiClient(
         }
 
         if (userId.isNotBlank() &&
-            (dateJoined == "توسط اینستاگرام منتشر نشده" || formerCount == "توسط اینستاگرام منتشر نشده")
+            (
+                dateJoined == "توسط اینستاگرام منتشر نشده" ||
+                    formerCount == "توسط اینستاگرام منتشر نشده" ||
+                    country.isBlank()
+                )
         ) {
             val jsonUrls = listOf(
                 "https://www.instagram.com/api/v1/users/$userId/about_this_account/",
@@ -669,10 +779,26 @@ class InstagramExtendedApiClient(
             }
 
             if (country.isBlank()) {
-                val directCountry = Regex("\"(?:account_based_in|country|about_this_account_country)\"\\s*:\\s*\"([^\"]{2,40})\"")
+                val directCountry = Regex("\"(?:account_based_in|country|about_this_account_country|country_name|primary_country)\"\\s*:\\s*\"([^\"]{2,60})\"")
                     .find(normalized)?.groupValues?.getOrNull(1)
                 if (!directCountry.isNullOrBlank() && !directCountry.equals("null", true)) {
-                    country = directCountry
+                    country = if (directCountry.equals("Not shared", true)) {
+                        "توسط اینستاگرام منتشر نشده"
+                    } else {
+                        directCountry
+                    }
+                } else {
+                    val anchor = normalized.indexOf("Account based in", ignoreCase = true).takeIf { it >= 0 }
+                        ?: normalized.indexOf("حساب مستقر در").takeIf { it >= 0 }
+                        ?: normalized.indexOf("کشور").takeIf { it >= 0 }
+                        ?: normalized.indexOf("موقعیت مکانی حساب")
+                    if (anchor >= 0) {
+                        val window = normalized.substring(anchor, minOf(normalized.length, anchor + 400))
+                        val parsedAbout = InstagramProfileTextParser.extractAboutAccountFromDialogText(window)
+                        if (parsedAbout.accountCountryLabel.isNotBlank()) {
+                            country = parsedAbout.accountCountryLabel
+                        }
+                    }
                 }
             }
         }
@@ -680,7 +806,7 @@ class InstagramExtendedApiClient(
         return AboutAccountDetails(
             dateJoinedLabel = dateJoined,
             formerUsernamesCountLabel = formerCount,
-            accountCountryLabel = country,
+            accountCountryLabel = country.ifBlank { "توسط اینستاگرام منتشر نشده" },
         )
     }
 
@@ -690,11 +816,13 @@ class InstagramExtendedApiClient(
         account: InstagramAccount,
         targetUsername: String = "",
         existingThreadHint: String = "",
+        repliedToItemId: String = "",
+        maxAttempts: Int = 3,
     ): DmSendResult = withContext(Dispatchers.IO) {
-        AppLogger.info("DM", "تلاش برای ارسال پیام به دایرکت کاربر", "targetUserId=$targetUserId | @$targetUsername")
+        AppLogger.info("DM", "تلاش برای ارسال پیام به دایرکت کاربر", "targetUserId=$targetUserId | @$targetUsername | replyTo=${repliedToItemId.take(20)}")
 
         var existingThreadId = existingThreadHint.trim().takeUnless { it.startsWith("web_") }.orEmpty()
-        if (existingThreadId.isBlank() && targetUserId.isNotBlank()) {
+        if (existingThreadId.isBlank() && targetUserId.isNotBlank() && !isMobileDmHostBlocked("https://i.instagram.com/api/v1/direct_v2/")) {
             val lookupUrl = "https://i.instagram.com/api/v1/direct_v2/threads/get_by_participants/?recipient_users=" +
                 URLEncoder.encode("[$targetUserId]", "UTF-8")
             val existingResp = tryGetJson(lookupUrl, account, "DM")
@@ -703,97 +831,130 @@ class InstagramExtendedApiClient(
 
         var lastCode = 0
         var lastErrMsg = ""
+        val validReplyItemId = repliedToItemId.trim().takeIf {
+            it.isNotBlank() &&
+                !it.startsWith("web") &&
+                !it.startsWith("manual_") &&
+                it.all { ch -> ch.isDigit() }
+        }.orEmpty()
+        var allowReplyParam = validReplyItemId.isNotBlank()
 
-        if (targetUserId.isNotBlank() || existingThreadId.isNotBlank()) {
-            val mutationToken = UUID.randomUUID().toString()
-            val offlineThreadingId = (System.currentTimeMillis() shl 22).toString()
-            val deviceUuid = UUID.randomUUID().toString()
-            val cleanUid = account.userId.trim()
-            val params = linkedMapOf(
-                "action" to "send_item",
-                "client_context" to mutationToken,
-                "mutation_token" to mutationToken,
-                "offline_threading_id" to offlineThreadingId,
-                "is_shh_mode" to "0",
-                "send_attribution" to "direct_thread",
-                "_uuid" to deviceUuid,
-                "device_id" to "android-${cleanUid.ifBlank { "1234567890abcdef" }.take(16)}",
-                "text" to messageText,
-            )
-            if (cleanUid.isNotBlank()) {
-                params["_uid"] = cleanUid
-            }
-            if (existingThreadId.isNotBlank()) {
-                params["thread_ids"] = "[\"$existingThreadId\"]"
-            } else {
-                params["recipient_users"] = "[[$targetUserId]]"
-            }
+        for (attempt in 1..maxAttempts.coerceIn(1, 4)) {
+            currentCoroutineContext().ensureActive()
 
-            val res = tryPostForm(
-                url = "https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/",
-                formParams = params,
-                account = account,
-                referer = "https://www.instagram.com/direct/inbox/",
-                tag = "DM",
-                preferWebView = false,
-            )
-            if (res != null) {
-                val (code, body) = res
-                lastCode = code
-                if (code in 200..299) {
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                    val status = json?.optString("status").orEmpty()
-                    val threadId = optCleanString(json?.optJSONObject("payload"), "thread_id")
-                        .ifBlank { optCleanString(json, "thread_id") }
-                        .ifBlank { existingThreadId }
-                    if (status == "ok" || threadId.isNotBlank()) {
-                        AppLogger.success("DM", "پیام در دایرکت ارسال شد", "targetUserId=$targetUserId | thread=$threadId")
-                        return@withContext DmSendResult(
-                            sent = true,
-                            threadId = threadId,
-                            noteFa = "پیام با موفقیت به دایرکت ارسال شد.",
-                        )
+            if ((targetUserId.isNotBlank() || existingThreadId.isNotBlank()) &&
+                !isMobileDmHostBlocked("https://i.instagram.com/api/v1/direct_v2/")
+            ) {
+                val mutationToken = UUID.randomUUID().toString()
+                val offlineThreadingId = (System.currentTimeMillis() shl 22).toString()
+                val deviceUuid = UUID.randomUUID().toString()
+                val cleanUid = account.userId.trim()
+                val params = linkedMapOf(
+                    "action" to "send_item",
+                    "client_context" to mutationToken,
+                    "mutation_token" to mutationToken,
+                    "offline_threading_id" to offlineThreadingId,
+                    "is_shh_mode" to "0",
+                    "send_attribution" to "direct_thread",
+                    "_uuid" to deviceUuid,
+                    "device_id" to "android-${cleanUid.ifBlank { "1234567890abcdef" }.take(16)}",
+                    "text" to messageText,
+                )
+                if (cleanUid.isNotBlank()) {
+                    params["_uid"] = cleanUid
+                }
+                if (existingThreadId.isNotBlank()) {
+                    params["thread_ids"] = "[\"$existingThreadId\"]"
+                } else {
+                    params["recipient_users"] = "[[$targetUserId]]"
+                }
+                if (allowReplyParam && validReplyItemId.isNotBlank()) {
+                    params["replied_to_item_id"] = validReplyItemId
+                    params["replied_to_client_context"] = validReplyItemId
+                }
+
+                val endpointUrl = "https://i.instagram.com/api/v1/direct_v2/threads/broadcast/text/"
+                val res = tryPostForm(
+                    url = endpointUrl,
+                    formParams = params,
+                    account = account,
+                    referer = "https://www.instagram.com/direct/inbox/",
+                    tag = "DM",
+                    preferWebView = false,
+                )
+                if (res != null) {
+                    val (code, body) = res
+                    lastCode = code
+                    if (code in 200..299) {
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        val status = json?.optString("status").orEmpty()
+                        val threadId = optCleanString(json?.optJSONObject("payload"), "thread_id")
+                            .ifBlank { optCleanString(json, "thread_id") }
+                            .ifBlank { existingThreadId }
+                        if (status == "ok" || threadId.isNotBlank()) {
+                            AppLogger.success(
+                                "DM",
+                                "پیام در دایرکت ارسال شد (تلاش $attempt)",
+                                "targetUserId=$targetUserId | thread=$threadId | replied=${allowReplyParam && validReplyItemId.isNotBlank()}",
+                            )
+                            return@withContext DmSendResult(
+                                sent = true,
+                                threadId = threadId,
+                                noteFa = "پیام با موفقیت به دایرکت ارسال شد.",
+                            )
+                        }
+                    } else {
+                        noteMobileDmHostFailure(endpointUrl, "HTTP $code $body")
+                    }
+                    lastErrMsg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
+                    // If reply parameter was rejected with 400, disable reply metadata and send plain message in next step/attempt
+                    if (code == 400 && allowReplyParam) {
+                        allowReplyParam = false
                     }
                 }
-                lastErrMsg = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
             }
-        }
 
-        // Primary web session path: open Instagram Direct in Chromium WebView UI and send message interactively
-        val bridge = coreClient.webViewBridge
-        if (bridge != null && (targetUsername.isNotBlank() || existingThreadId.isNotBlank())) {
-            val webUiRes = bridge.sendDmViaWebUi(
-                targetUsername = targetUsername,
-                existingThreadId = existingThreadId,
-                messageText = messageText,
-                cookieHeader = account.sessionCookie,
-                userAgent = account.userAgent.ifBlank { InstagramApiClient.WEB_DESKTOP_USER_AGENT },
-            )
-            if (webUiRes.sent) {
-                return@withContext DmSendResult(
-                    sent = true,
-                    threadId = webUiRes.threadId.ifBlank { existingThreadId },
-                    noteFa = "پیام با موفقیت از طریق رابط وب دایرکت ارسال شد.",
+            // WebView Direct UI send (runs both when REST fails OR when i.instagram.com direct_v2 is blocked)
+            val bridge = coreClient.webViewBridge
+            if (bridge != null && (targetUsername.isNotBlank() || existingThreadId.isNotBlank())) {
+                val webUiRes = bridge.sendDmViaWebUi(
+                    targetUsername = targetUsername,
+                    existingThreadId = existingThreadId,
+                    messageText = messageText,
+                    cookieHeader = account.sessionCookie,
+                    userAgent = account.userAgent.ifBlank { InstagramApiClient.WEB_DESKTOP_USER_AGENT },
                 )
+                if (webUiRes.sent) {
+                    AppLogger.success("DM", "پیام از طریق رابط وب دایرکت ارسال شد (تلاش $attempt)", "@$targetUsername")
+                    return@withContext DmSendResult(
+                        sent = true,
+                        threadId = webUiRes.threadId.ifBlank { existingThreadId },
+                        noteFa = "پیام با موفقیت از طریق رابط وب دایرکت ارسال شد.",
+                    )
+                }
+                if (webUiRes.error.isNotBlank()) {
+                    lastErrMsg = webUiRes.error
+                }
+                if (webUiRes.threadId.isNotBlank()) {
+                    existingThreadId = webUiRes.threadId
+                }
             }
-            if (webUiRes.error.isNotBlank()) {
-                lastErrMsg = webUiRes.error
-            }
-            if (webUiRes.threadId.isNotBlank()) {
-                existingThreadId = webUiRes.threadId
+
+            if (attempt < maxAttempts) {
+                kotlinx.coroutines.delay(1300L * attempt)
             }
         }
 
         AppLogger.warn(
             "DM",
-            "ارسال خودکار دایرکت انجام نشد (کد $lastCode)",
+            "ارسال خودکار دایرکت پس از $maxAttempts تلاش انجام نشد (کد $lastCode)",
             lastErrMsg.ifBlank { "fallback to manual copy" },
         )
         DmSendResult(
             sent = false,
             threadId = existingThreadId,
             noteFa = lastErrMsg.ifBlank {
-                "ارسال خودکار دایرکت محدود شد (کد $lastCode). حساب ثبت شد؛ کد را کپی و در پیوی ارسال کنید."
+                "ارسال خودکار دایرکت محدود شد (کد $lastCode). می‌توانید دکمه ارسال مجدد را بزنید یا کد را دستی بفرستید."
             },
         )
     }
@@ -1072,12 +1233,24 @@ class InstagramExtendedApiClient(
                 ?: p.threadId.takeUnless { it.startsWith("web_") }.orEmpty()
             matchedTid.isBlank() || threadLatestMap[matchedTid] == null
         }
+        val anyVerifiedPartner = knownPartners.any { it.isVerified }
+        val verifiedPartnerMissingPostsInRest = anyVerifiedPartner && knownPartners.any { p ->
+            if (!p.isVerified) return@any false
+            val uname = p.username.lowercase()
+            val hasPostForPartner = sharedPosts.any { sp ->
+                (p.userId.isNotBlank() && sp.senderUserId == p.userId) ||
+                    sp.senderUsername.equals(uname, ignoreCase = true) ||
+                    (p.threadId.isNotBlank() && sp.threadId == p.threadId)
+            }
+            p.threadId.startsWith("web_") || !hasPostForPartner
+        }
 
         // WebView Direct UI fallback/enrichment when REST returned empty, failed, or missed LightSpeed/E2EE threads
         val shouldRunWebUiFallback = (primaryJson == null && pendingJson == null) ||
             allThreads.isEmpty() ||
             (knownPartners.isNotEmpty() && sharedPosts.isEmpty()) ||
-            missingPartnerThreadOrPreview
+            missingPartnerThreadOrPreview ||
+            verifiedPartnerMissingPostsInRest
         val bridge = coreClient.webViewBridge
         if (shouldRunWebUiFallback && bridge != null) {
             val partnerNames = knownPartners.map { it.username.lowercase() }.distinct()
@@ -1149,17 +1322,17 @@ class InstagramExtendedApiClient(
                             webScan.threadIdByUsername[it.username.lowercase()] == tid ||
                             (inferredUname.isNotBlank() && it.username.equals(inferredUname, ignoreCase = true))
                     }
-                    urls.forEach { rawUrl ->
+                    urls.forEachIndexed { posIdx, rawUrl ->
                         InstagramUrlParser.parsePostOrCommentUrl(rawUrl)?.let { parsed ->
                             sharedPosts.add(
                                 DmSharedPostMessage(
-                                    dmItemId = "webdm_${tid}_${parsed.shortcode}",
+                                    dmItemId = "webdm_${tid}_pos${posIdx}_${parsed.shortcode}",
                                     threadId = tid,
                                     senderUserId = partner?.userId.orEmpty(),
                                     senderUsername = partner?.username.orEmpty(),
                                     parsedUrl = parsed,
                                     textSnippet = rawUrl,
-                                    timestampMicros = nowMs * 1000L,
+                                    timestampMicros = (nowMs + posIdx) * 1000L,
                                 ),
                             )
                         }
@@ -1179,16 +1352,16 @@ class InstagramExtendedApiClient(
                                 webScan.threadIdByUsername[it.username.lowercase()] == inspectedTid ||
                                 (inferredUname.isNotBlank() && it.username.equals(inferredUname, ignoreCase = true))
                         }
-                        dmPayloadUrls.distinctBy { it.shortcode }.forEach { parsed ->
+                        dmPayloadUrls.forEachIndexed { posIdx, parsed ->
                             sharedPosts.add(
                                 DmSharedPostMessage(
-                                    dmItemId = "webgql_${inspectedTid}_${parsed.shortcode}",
+                                    dmItemId = "webgql_${inspectedTid}_pos${posIdx}_${parsed.shortcode}",
                                     threadId = inspectedTid,
                                     senderUserId = partner?.userId.orEmpty(),
                                     senderUsername = partner?.username.orEmpty(),
                                     parsedUrl = parsed,
                                     textSnippet = parsed.canonicalPostUrl,
-                                    timestampMicros = nowMs * 1000L,
+                                    timestampMicros = (nowMs + posIdx) * 1000L,
                                 ),
                             )
                         }
@@ -1236,7 +1409,7 @@ class InstagramExtendedApiClient(
         }
         AppLogger.info("Hashtag", "شروع جستجوی پست‌ها و آمار هشتگ #$cleanTag")
         val diagnostics = mutableListOf<String>()
-        val encodedTag = URLEncoder.encode(cleanTag, "UTF-8")
+        val encodedTag = android.net.Uri.encode(cleanTag)
         val encodedHashQuery = URLEncoder.encode("#$cleanTag", "UTF-8")
         val rankToken = UUID.randomUUID().toString()
         val nowMillis = System.currentTimeMillis()
@@ -1369,7 +1542,7 @@ class InstagramExtendedApiClient(
             }
         }
 
-        // 0. Dedicated search endpoints first to grab exact total media_count
+        // 0. Dedicated search endpoints first to grab exact total media_count (including "list", "hashtags", and "results")
         val tagSearchUrls = listOf(
             "https://www.instagram.com/api/v1/web/search/topsearch/?context=hashtag&query=$encodedTag",
             "https://www.instagram.com/api/v1/tags/search/?q=$encodedTag&count=20",
@@ -1378,27 +1551,21 @@ class InstagramExtendedApiClient(
         )
         for (sUrl in tagSearchUrls) {
             val sJson = tryGetJson(sUrl, account, "Hashtag", diagnostics) ?: continue
-            val resultsArr = sJson.optJSONArray("results") ?: JSONArray()
-            for (i in 0 until resultsArr.length()) {
-                val obj = resultsArr.optJSONObject(i) ?: continue
-                val name = optCleanString(obj, "name")
-                if (name.equals(cleanTag, ignoreCase = true) || (i == 0 && totalMediaCount == 0L)) {
-                    recordMediaCount(obj.optLong("media_count", 0L))
-                    val sub = optCleanString(obj, "search_result_subtitle")
-                        .ifBlank { optCleanString(obj, "formatted_media_count") }
-                    recordMediaCount(InstagramProfileTextParser.extractHashtagTotalCount(sub, cleanTag))
-                }
-            }
-            val hashtagsArr = sJson.optJSONArray("hashtags") ?: JSONArray()
-            for (i in 0 until hashtagsArr.length()) {
-                val holder = hashtagsArr.optJSONObject(i) ?: continue
-                val obj = holder.optJSONObject("hashtag") ?: holder
-                val name = optCleanString(obj, "name")
-                if (name.equals(cleanTag, ignoreCase = true) || (i == 0 && totalMediaCount == 0L)) {
-                    recordMediaCount(obj.optLong("media_count", 0L))
-                    val sub = optCleanString(obj, "search_result_subtitle")
-                        .ifBlank { optCleanString(obj, "formatted_media_count") }
-                    recordMediaCount(InstagramProfileTextParser.extractHashtagTotalCount(sub, cleanTag))
+            listOfNotNull(
+                sJson.optJSONArray("results"),
+                sJson.optJSONArray("hashtags"),
+                sJson.optJSONArray("list"),
+            ).forEach { arr ->
+                for (i in 0 until arr.length()) {
+                    val holder = arr.optJSONObject(i) ?: continue
+                    val obj = holder.optJSONObject("hashtag") ?: holder
+                    val name = optCleanString(obj, "name")
+                    if (name.equals(cleanTag, ignoreCase = true) || (i == 0 && totalMediaCount == 0L && name.isNotBlank())) {
+                        recordMediaCount(obj.optLong("media_count", 0L))
+                        val sub = optCleanString(obj, "search_result_subtitle")
+                            .ifBlank { optCleanString(obj, "formatted_media_count") }
+                        recordMediaCount(InstagramProfileTextParser.extractHashtagTotalCount(sub, cleanTag))
+                    }
                 }
             }
             if (totalMediaCount > 0L) break
@@ -1407,7 +1574,7 @@ class InstagramExtendedApiClient(
         val gqlTagVars = URLEncoder.encode(
             JSONObject().apply {
                 put("tag_name", cleanTag)
-                put("first", 24)
+                put("first", 36)
             }.toString(),
             "UTF-8",
         )
@@ -1424,6 +1591,7 @@ class InstagramExtendedApiClient(
             "https://www.instagram.com/graphql/query/?query_hash=9b498c08113f1e09617a1703c22b2f32&variables=$gqlTagVars",
             "https://www.instagram.com/api/v1/tags/logged_out_web_info/?tag_name=$encodedTag",
         )
+        var gqlEndCursor: String? = null
         for (url in getUrls) {
             val before = collected.size
             val resp = tryGetJson(url, account, "Hashtag", diagnostics)
@@ -1434,49 +1602,97 @@ class InstagramExtendedApiClient(
                 if (gained > 0) {
                     AppLogger.success("Hashtag", "پیدا شد: +$gained پست برای #$cleanTag", url.removePrefix("https://").take(90))
                 }
+                if (url.contains("graphql/query")) {
+                    val pageInfo = resp.optJSONObject("data")?.optJSONObject("hashtag")
+                        ?.optJSONObject("edge_hashtag_to_media")?.optJSONObject("page_info")
+                    if (pageInfo?.optBoolean("has_next_page", false) == true) {
+                        gqlEndCursor = optCleanString(pageInfo, "end_cursor")
+                    }
+                }
             }
-            if (collected.size >= 18 && totalMediaCount > 0L) break
+            if (collected.size >= 45 && totalMediaCount > 0L) break
         }
 
-        // 2. POST /api/v1/tags/{tag}/sections/ (www via WebView + i, recent & top tabs)
-        if (collected.size < 12) {
+        // Paginate GraphQL cursor if available and more posts needed
+        var gqlPage = 1
+        while (!gqlEndCursor.isNullOrBlank() && gqlPage < 3 && collected.size < 45) {
+            val nextVars = URLEncoder.encode(
+                JSONObject().apply {
+                    put("tag_name", cleanTag)
+                    put("first", 36)
+                    put("after", gqlEndCursor)
+                }.toString(),
+                "UTF-8",
+            )
+            val nextUrl = "https://www.instagram.com/graphql/query/?query_hash=9b498c08113f1e09617a1703c22b2f32&variables=$nextVars"
+            val nextResp = tryGetJson(nextUrl, account, "Hashtag", diagnostics) ?: break
+            walkJsonForMedias(nextResp)
+            val pageInfo = nextResp.optJSONObject("data")?.optJSONObject("hashtag")
+                ?.optJSONObject("edge_hashtag_to_media")?.optJSONObject("page_info")
+            gqlEndCursor = if (pageInfo?.optBoolean("has_next_page", false) == true) {
+                optCleanString(pageInfo, "end_cursor").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            gqlPage++
+            coreClient.antiBanPause(280L, 520L, gqlPage)
+        }
+
+        // 2. POST /api/v1/tags/{tag}/sections/ with multi-page pagination (www via WebView + i, recent & top tabs)
+        if (collected.size < 42) {
             val sectionUrls = listOf(
                 "https://www.instagram.com/api/v1/tags/$encodedTag/sections/" to true,
                 "https://i.instagram.com/api/v1/tags/$encodedTag/sections/" to false,
             )
             outer@ for ((secUrl, useWebView) in sectionUrls) {
                 for (tab in listOf("recent", "top")) {
-                    val res = tryPostForm(
-                        url = secUrl,
-                        formParams = mapOf(
+                    var nextMaxId: String? = null
+                    var nextPage = 0
+                    val seenCursors = HashSet<String>()
+                    do {
+                        val params = linkedMapOf(
                             "tab" to tab,
                             "include_persistent" to "0",
-                        ),
-                        account = account,
-                        referer = "https://www.instagram.com/explore/tags/$encodedTag/",
-                        tag = "Hashtag",
-                        preferWebView = useWebView,
-                        diagnostics = diagnostics,
-                    ) ?: continue
-                    val (code, body) = res
-                    if (code in 200..299 && body.isNotBlank()) {
-                        val before = collected.size
-                        runCatching { JSONObject(body) }.getOrNull()?.let { obj ->
-                            walkJsonForTagCount(obj)
-                            walkJsonForMedias(obj)
+                        )
+                        if (!nextMaxId.isNullOrBlank()) {
+                            params["max_id"] = nextMaxId
                         }
+                        if (nextPage > 0) {
+                            params["page"] = nextPage.toString()
+                        }
+                        val res = tryPostForm(
+                            url = secUrl,
+                            formParams = params,
+                            account = account,
+                            referer = "https://www.instagram.com/explore/tags/$encodedTag/",
+                            tag = "Hashtag",
+                            preferWebView = useWebView,
+                            diagnostics = diagnostics,
+                        ) ?: break
+                        val (code, body) = res
+                        if (code !in 200..299 || body.isBlank()) break
+                        val before = collected.size
+                        val obj = runCatching { JSONObject(body) }.getOrNull() ?: break
+                        walkJsonForTagCount(obj)
+                        walkJsonForMedias(obj)
                         val gained = collected.size - before
                         if (gained > 0) {
-                            AppLogger.success("Hashtag", "بخش sections ($tab): +$gained پست", secUrl.removePrefix("https://"))
+                            AppLogger.success("Hashtag", "بخش sections ($tab صفحه ${nextPage + 1}): +$gained پست", secUrl.removePrefix("https://"))
                         }
-                    }
-                    if (collected.size >= 18) break@outer
+                        val candidateMax = optCleanString(obj, "next_max_id")
+                            .takeIf { it.isNotBlank() && seenCursors.add(it) }
+                        val moreAvailable = obj.optBoolean("more_available", candidateMax != null)
+                        nextMaxId = if (moreAvailable) candidateMax else null
+                        nextPage++
+                        if (collected.size >= 45) break@outer
+                        if (nextMaxId != null) coreClient.antiBanPause(300L, 550L, nextPage)
+                    } while (nextMaxId != null && nextPage < 3)
                 }
             }
         }
 
         // 3. Chromium WebView live HTML + GraphQL/XHR interception + rendered DOM post grid + header count fallback
-        if (collected.size < 8 || totalMediaCount == 0L) {
+        if (collected.size < 36 || totalMediaCount == 0L) {
             val pageUrls = listOf(
                 "https://www.instagram.com/explore/tags/$encodedTag/",
                 "https://www.instagram.com/explore/search/keyword/?q=$encodedHashQuery",
@@ -1540,7 +1756,7 @@ class InstagramExtendedApiClient(
                 if (gained > 0) {
                     AppLogger.success("Hashtag", "از صفحه وب هشتگ +$gained پست استخراج شد", pageUrl)
                 }
-                if (collected.size >= 12 && totalMediaCount > 0L) break
+                if (collected.size >= 36 && totalMediaCount > 0L) break
             }
         }
 
@@ -1566,7 +1782,10 @@ class InstagramExtendedApiClient(
         HashtagSearchResult(
             tagName = cleanTag,
             totalMediaCount = totalMediaCount,
-            posts = collected.values.sortedByDescending { it.takenAtUtc },
+            posts = collected.values.sortedWith(
+                compareByDescending<HashtagPost> { it.takenAtUtc > 0L }
+                    .thenByDescending { it.takenAtUtc },
+            ),
         )
     }
 
@@ -1991,39 +2210,62 @@ class InstagramExtendedApiClient(
         chatId: String,
         text: String,
     ) = withContext(Dispatchers.IO) {
-        val cleanToken = botToken.trim()
-        val cleanChatId = chatId.trim()
+        val rawToken = InstagramProfileTextParser.normalizeDigits(botToken).trim()
+        val cleanToken = if (rawToken.startsWith("bot", ignoreCase = true) && rawToken.drop(3).contains(":")) {
+            rawToken.substring(3).trim()
+        } else {
+            rawToken
+        }
+        val cleanChatId = InstagramProfileTextParser.normalizeDigits(chatId).trim()
         if (cleanToken.isBlank() || cleanChatId.isBlank()) {
             throw InstagramApiException("توکن ربات تلگرام یا آیدی عددی ادمین وارد نشده است.")
         }
-        val payload = JSONObject().apply {
-            put("chat_id", cleanChatId)
-            put("text", text)
-            put("disable_web_page_preview", false)
-        }.toString()
-
-        val request = Request.Builder()
-            .url("https://api.telegram.org/bot$cleanToken/sendMessage")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-
-        val resp = try {
-            coreClient.client.newCall(request).execute()
-        } catch (e: IOException) {
-            AppLogger.error("Telegram", "خطای اتصال به سرور تلگرام", e.localizedMessage.orEmpty())
-            throw InstagramApiException("خطا در ارتباط با سرور تلگرام: ${e.localizedMessage ?: "بررسی شبکه"}")
+        if (!cleanToken.contains(":")) {
+            throw InstagramApiException("فرمت توکن ربات تلگرام معتبر نیست (باید شامل : باشد، مانند 123456:AAH...).")
         }
-        resp.use { r ->
-            val body = r.body?.string().orEmpty()
-            val ok = runCatching { JSONObject(body).optBoolean("ok", false) }.getOrDefault(false)
-            if (!r.isSuccessful || !ok) {
-                val desc = runCatching { JSONObject(body).optString("description") }.getOrDefault("")
-                AppLogger.error("Telegram", "ارسال پیام تلگرام ناموفق (${r.code})", desc)
-                throw InstagramApiException(
-                    "ارسال پیام به تلگرام ناموفق بود (${r.code}): ${desc.ifBlank { "توکن یا آیدی عددی ادمین را بررسی کنید." }}",
-                )
+        val chunks = if (text.length <= 4000) listOf(text) else text.chunked(3900)
+        for ((index, chunk) in chunks.withIndex()) {
+            val payload = JSONObject().apply {
+                put("chat_id", cleanChatId)
+                put("text", chunk)
+                put("disable_web_page_preview", false)
+            }.toString()
+
+            val request = Request.Builder()
+                .url("https://api.telegram.org/bot$cleanToken/sendMessage")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            val resp = try {
+                coreClient.client.newCall(request).execute()
+            } catch (e: IOException) {
+                AppLogger.error("Telegram", "خطای اتصال به سرور تلگرام", e.localizedMessage.orEmpty())
+                throw InstagramApiException("خطا در ارتباط با سرور تلگرام: ${e.localizedMessage ?: "اتصال شبکه یا فیلترشکن را بررسی کنید"}")
             }
-            AppLogger.success("Telegram", "پیام به ربات تلگرام ارسال شد", "chatId=$cleanChatId")
+            resp.use { r ->
+                val body = r.body?.string().orEmpty()
+                val ok = runCatching { JSONObject(body).optBoolean("ok", false) }.getOrDefault(false)
+                if (!r.isSuccessful || !ok) {
+                    val desc = runCatching { JSONObject(body).optString("description") }.getOrDefault("")
+                    val hintFa = when {
+                        r.code == 401 || r.code == 404 || desc.contains("Not Found", true) || desc.contains("Unauthorized", true) ->
+                            "توکن ربات تلگرام اشتباه است یا منقضی شده."
+                        desc.contains("chat not found", true) ->
+                            "چت یا کاربر یافت نشد! ابتدا در تلگرام به ربات خود پیام /start بفرستید (یا اگر کانال است ربات را ادمین کنید) و آیدی عددی را صحیح وارد نمایید."
+                        desc.contains("blocked", true) ->
+                            "ربات توسط کاربر در تلگرام بلاک شده است."
+                        desc.contains("not enough rights", true) ->
+                            "ربات دسترسی ارسال پیام در این گروه/کانال را ندارد."
+                        else -> desc.ifBlank { "توکن یا آیدی عددی ادمین را بررسی کنید." }
+                    }
+                    AppLogger.error("Telegram", "ارسال پیام تلگرام ناموفق (HTTP ${r.code})", "desc=$desc | body=$body")
+                    throw InstagramApiException("ارسال به تلگرام ناموفق بود (کد ${r.code}): $hintFa")
+                }
+            }
+            if (index < chunks.lastIndex) {
+                kotlinx.coroutines.delay(400L)
+            }
         }
+        AppLogger.success("Telegram", "پیام به ربات تلگرام ارسال شد", "chatId=$cleanChatId | parts=${chunks.size}")
     }
 }

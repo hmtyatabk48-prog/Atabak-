@@ -44,6 +44,7 @@ data class WebViewHtmlSnapshot(
     val ogDescription: String,
     val description: String,
     val ogImage: String,
+    val ogVideo: String = "",
     val viewerId: String,
     val viewerUsername: String,
     val jsonScripts: List<String>,
@@ -57,6 +58,18 @@ data class WebViewDmSendResult(
     val sent: Boolean,
     val threadId: String = "",
     val error: String = "",
+)
+
+data class WebViewCommentLiker(
+    val userId: String = "",
+    val username: String,
+    val fullName: String = "",
+    val profilePicUrl: String = "",
+)
+
+data class WebViewCommentLikersResult(
+    val users: List<WebViewCommentLiker> = emptyList(),
+    val capturedPayloads: List<String> = emptyList(),
 )
 
 data class WebViewDmScanResult(
@@ -445,10 +458,14 @@ class WebViewInstagramBridge private constructor(
                 })();
             """.trimIndent()
 
-            val maxSteps = if (isTagOrExplore) 14 else 10
+            val maxSteps = if (isTagOrExplore) 22 else 11
             for (step in 0 until maxSteps) {
                 kotlinx.coroutines.delay(if (step == 0) 1000L else 600L)
-                if ((step == 2 || step == 4 || step == 7) && !isAccountsPage) {
+                if (isTagOrExplore && step in listOf(2, 4, 6, 9, 12, 15, 18)) {
+                    withContext(Dispatchers.Main) {
+                        wv.evaluateJavascript("try { window.scrollBy(0, 950); } catch(e){}", null)
+                    }
+                } else if ((step == 2 || step == 4 || step == 7) && !isAccountsPage) {
                     withContext(Dispatchers.Main) {
                         wv.evaluateJavascript("try { window.scrollBy(0, 650); } catch(e){}", null)
                     }
@@ -462,115 +479,14 @@ class WebViewInstagramBridge private constructor(
 
                 val hydrated = when {
                     isAccountsPage -> bodyLen > 40 && (pCount > 0 || step >= 1)
-                    isTagOrExplore -> (linkCount >= 8 && step >= 2) || (linkCount >= 3 && step >= 7) || (linkCount >= 1 && step >= 10)
+                    isTagOrExplore -> (linkCount >= 32 && step >= 6) || (linkCount >= 18 && step >= 12) || (linkCount >= 6 && step >= 18)
                     else -> (hasStats && pCount >= 1 && step >= 1) || (hasStats && bodyLen > 120 && step >= 2)
                 }
                 if (hydrated) break
             }
 
-            // Optionally click the top username heading (or Options -> About this account) on profile pages
-            var aboutDialogText = ""
-            if (clickAboutDialog && !isTagOrExplore && !isAccountsPage) {
-                val clickAboutScript = """
-                    (function() {
-                        try {
-                            window.scrollTo(0, 0);
-                            var pathPart = (window.location.pathname || '').split('/').filter(Boolean)[0] || '';
-                            var targetName = pathPart.toLowerCase();
-                            var candidates = document.querySelectorAll('header h1, header h2, header [role="button"], header span, main h2, main h1');
-                            for (var i = 0; i < candidates.length; i++) {
-                                var el = candidates[i];
-                                var t = (el.innerText || el.textContent || '').trim().replace(/^@/, '').toLowerCase();
-                                if (t && targetName && (t === targetName || t.indexOf(targetName) === 0) && t.length <= targetName.length + 4) {
-                                    var clickable = el.closest('[role="button"], button, a') || el;
-                                    clickable.click();
-                                    return 'clicked_username';
-                                }
-                            }
-                            var moreBtn = document.querySelector('header svg[aria-label*="Options"], header svg[aria-label*="More"], header svg[aria-label*="گزینه"], header [aria-label*="Options"], header [aria-label*="More"]');
-                            if (moreBtn) {
-                                var btnParent = moreBtn.closest('[role="button"], button') || moreBtn;
-                                btnParent.click();
-                                return 'clicked_options';
-                            }
-                            return 'not_found';
-                        } catch (e) {
-                            return 'err';
-                        }
-                    })();
-                """.trimIndent()
-
-                val clickRes = evalJsString(wv, clickAboutScript, 2500L).orEmpty()
-                if (clickRes == "clicked_options") {
-                    kotlinx.coroutines.delay(900L)
-                    val clickMenuItemJs = """
-                        (function() {
-                            var items = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], [role="menu"] [role="menuitem"], button');
-                            for (var i = 0; i < items.length; i++) {
-                                var txt = (items[i].innerText || '').trim();
-                                if (/about this account|درباره این حساب/i.test(txt)) {
-                                    items[i].click();
-                                    return 'clicked_about_menu';
-                                }
-                            }
-                            return 'no_menu_item';
-                        })();
-                    """.trimIndent()
-                    evalJsString(wv, clickMenuItemJs, 2000L)
-                }
-
-                if (clickRes != "not_found" && clickRes != "err") {
-                    val readDialogJs = """
-                        (function() {
-                            try {
-                                var dialogs = document.querySelectorAll('[role="dialog"]');
-                                var texts = [];
-                                for (var i = 0; i < dialogs.length; i++) {
-                                    var t = (dialogs[i].innerText || '').trim();
-                                    if (t.length > 0) texts.push(t);
-                                }
-                                return texts.join('\n---\n');
-                            } catch (e) {
-                                return '';
-                            }
-                        })();
-                    """.trimIndent()
-
-                    for (step in 0 until 7) {
-                        kotlinx.coroutines.delay(if (step == 0) 950L else 550L)
-                        val dlg = evalJsString(wv, readDialogJs, 2000L).orEmpty()
-                        if (dlg.contains("Date joined", ignoreCase = true) ||
-                            dlg.contains("Former usernames", ignoreCase = true) ||
-                            dlg.contains("تاریخ پیوستن") ||
-                            dlg.contains("نام‌های کاربری قبلی")
-                        ) {
-                            aboutDialogText = dlg
-                            break
-                        }
-                        if (dlg.contains("About this account", ignoreCase = true) || dlg.contains("درباره این حساب")) {
-                            // Sometimes Instagram shows an intermediate sheet where you click "About this account"
-                            evalJsString(
-                                wv,
-                                """
-                                (function(){
-                                    var btns = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], [role="dialog"] a');
-                                    for (var i = 0; i < btns.length; i++) {
-                                        var txt = (btns[i].innerText || '').trim();
-                                        if (/about this account|درباره این حساب/i.test(txt)) { btns[i].click(); return '1'; }
-                                    }
-                                    return '0';
-                                })();
-                                """.trimIndent(),
-                                1500L,
-                            )
-                        }
-                    }
-                    if (aboutDialogText.isNotBlank()) {
-                        AppLogger.success("WebView", "مودال «درباره این حساب» با کلیک روی نام کاربری خوانده شد")
-                    }
-                }
-            }
-
+            // Capture full hydrated scripts, payloads & DOM BEFORE clicking any profile modal
+            // so modal navigation or overlay cannot wipe profile header stats.
             val extractScript = """
                 (function() {
                     try {
@@ -587,7 +503,7 @@ class WebViewInstagramBridge private constructor(
                         var links = [];
                         var seenHref = {};
                         var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"]');
-                        for (var j = 0; j < anchors.length && links.length < 48; j++) {
+                        for (var j = 0; j < anchors.length && links.length < 96; j++) {
                             var a = anchors[j];
                             var href = a.href || a.getAttribute('href') || '';
                             if (!href || seenHref[href]) continue;
@@ -599,7 +515,9 @@ class WebViewInstagramBridge private constructor(
                                 altText: img ? (img.getAttribute('alt') || '') : ''
                             });
                         }
-                        var bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 7000) : '';
+                        var vidEl = document.querySelector('video');
+                        var ogVid = metaVal('property', 'og:video:secure_url') || metaVal('property', 'og:video') || (vidEl ? (vidEl.currentSrc || vidEl.src || '') : '');
+                        var bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 7500) : '';
                         var html = document.documentElement ? document.documentElement.innerHTML : '';
                         var vMatch = html.match(/"viewerId":"(\d+)"/) || html.match(/"actorID":"(\d+)"/);
                         var pvIdx = html.indexOf('PolarisViewer');
@@ -612,10 +530,11 @@ class WebViewInstagramBridge private constructor(
                             ogDescription: metaVal('property', 'og:description'),
                             description: metaVal('name', 'description'),
                             ogImage: metaVal('property', 'og:image'),
+                            ogVideo: ogVid || '',
                             viewerId: vMatch ? vMatch[1] : '',
                             viewerUsername: uMatch ? uMatch[1] : '',
                             scripts: scripts,
-                            capturedPayloads: (window.__igCapturedPayloads || []).slice(0, 65),
+                            capturedPayloads: (window.__igCapturedPayloads || []).slice(0, 90),
                             bodyText: bodyText,
                             postLinks: links
                         });
@@ -669,19 +588,176 @@ class WebViewInstagramBridge private constructor(
                             ogDescription = obj.optString("ogDescription"),
                             description = obj.optString("description"),
                             ogImage = obj.optString("ogImage"),
+                            ogVideo = obj.optString("ogVideo"),
                             viewerId = obj.optString("viewerId"),
                             viewerUsername = obj.optString("viewerUsername"),
                             jsonScripts = list,
                             capturedApiPayloads = capList,
                             renderedBodyText = obj.optString("bodyText"),
                             renderedPostLinks = postLinks,
-                            aboutDialogText = aboutDialogText,
+                            aboutDialogText = "",
                         )
                     }.getOrNull()
                     snapDeferred.complete(parsed)
                 }
             }
-            val snap = withTimeoutOrNull(7000L) { snapDeferred.await() }
+            var snap = withTimeoutOrNull(7000L) { snapDeferred.await() }
+
+            // Optionally click the top clickable username heading (or Options -> About this account) AFTER base snapshot capture
+            var aboutDialogText = ""
+            if (clickAboutDialog && !isTagOrExplore && !isAccountsPage && snap != null) {
+                dismissBlockingDialogs(wv)
+                val readDialogJs = """
+                    (function() {
+                        try {
+                            var dialogs = document.querySelectorAll('[role="dialog"]');
+                            var texts = [];
+                            for (var i = 0; i < dialogs.length; i++) {
+                                var t = (dialogs[i].innerText || '').trim();
+                                if (t.length > 0) texts.push(t);
+                            }
+                            return texts.join('\n---\n');
+                        } catch (e) {
+                            return '';
+                        }
+                    })();
+                """.trimIndent()
+
+                val clickAboutScript = """
+                    (function() {
+                        try {
+                            window.scrollTo(0, 0);
+                            var pathPart = (window.location.pathname || '').split('/').filter(Boolean)[0] || '';
+                            var targetName = pathPart.toLowerCase();
+                            var candidates = document.querySelectorAll('header h1, header h2, header [role="button"], header span, main [role="button"] h2, main [role="button"] span');
+                            for (var i = 0; i < candidates.length; i++) {
+                                var el = candidates[i];
+                                var raw = (el.innerText || el.textContent || '').replace(/[\u200e\u200f\u200c\s]+/g, ' ').trim();
+                                var clean = raw.replace(/^@/, '').toLowerCase();
+                                var firstLine = clean.split('\n')[0].trim();
+                                if (targetName && (clean === targetName || firstLine === targetName || (clean.indexOf(targetName) === 0 && clean.length <= targetName.length + 6))) {
+                                    var btn = el.closest('[role="button"], button');
+                                    var targetEl = btn || el;
+                                    if (targetEl.tagName === 'A') {
+                                        var href = targetEl.getAttribute('href') || '';
+                                        if (href && href !== '#' && href.indexOf('about') < 0) continue;
+                                    }
+                                    targetEl.click();
+                                    return 'clicked_username';
+                                }
+                            }
+                            return 'no_username_btn';
+                        } catch (e) {
+                            return 'err';
+                        }
+                    })();
+                """.trimIndent()
+
+                suspend fun tryClickOptionsMenu(): String {
+                    val optRes = evalJsString(
+                        wv,
+                        """
+                        (function(){
+                            var moreBtn = document.querySelector('header svg[aria-label*="Options"], header svg[aria-label*="More"], header svg[aria-label*="گزینه"], header svg[aria-label*="بیشتر"], header [aria-label*="Options"], header [aria-label*="More"]');
+                            if (moreBtn) {
+                                (moreBtn.closest('[role="button"], button') || moreBtn).click();
+                                return 'clicked_options';
+                            }
+                            return 'not_found';
+                        })();
+                        """.trimIndent(),
+                        2000L,
+                    ).orEmpty()
+                    if (optRes == "clicked_options") {
+                        kotlinx.coroutines.delay(950L)
+                        evalJsString(
+                            wv,
+                            """
+                            (function() {
+                                var items = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], [role="menu"] [role="menuitem"], button');
+                                for (var i = 0; i < items.length; i++) {
+                                    var txt = (items[i].innerText || '').trim();
+                                    if (/about this account|درباره این حساب/i.test(txt)) {
+                                        items[i].click();
+                                        return 'clicked_about_menu';
+                                    }
+                                }
+                                return 'no_menu_item';
+                            })();
+                            """.trimIndent(),
+                            2000L,
+                        )
+                    }
+                    return optRes
+                }
+
+                val clickRes = evalJsString(wv, clickAboutScript, 2500L).orEmpty()
+                if (clickRes == "clicked_username") {
+                    kotlinx.coroutines.delay(900L)
+                    val initialDlg = evalJsString(wv, readDialogJs, 1800L).orEmpty()
+                    if (initialDlg.isBlank()) {
+                        // Username heading was not clickable; fall back to Options (...) -> About this account
+                        tryClickOptionsMenu()
+                    }
+                } else {
+                    tryClickOptionsMenu()
+                }
+
+                for (step in 0 until 8) {
+                    kotlinx.coroutines.delay(if (step == 0) 850L else 550L)
+                    val dlg = evalJsString(wv, readDialogJs, 2000L).orEmpty()
+                    if (dlg.contains("Date joined", ignoreCase = true) ||
+                        dlg.contains("Former usernames", ignoreCase = true) ||
+                        dlg.contains("Account based in", ignoreCase = true) ||
+                        dlg.contains("تاریخ پیوستن") ||
+                        dlg.contains("نام‌های کاربری قبلی") ||
+                        dlg.contains("حساب مستقر در")
+                    ) {
+                        aboutDialogText = dlg
+                        break
+                    }
+                    if (dlg.contains("About this account", ignoreCase = true) || dlg.contains("درباره این حساب")) {
+                        evalJsString(
+                            wv,
+                            """
+                            (function(){
+                                var btns = document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"], [role="dialog"] a');
+                                for (var i = 0; i < btns.length; i++) {
+                                    var txt = (btns[i].innerText || '').trim();
+                                    if (/about this account|درباره این حساب/i.test(txt)) { btns[i].click(); return '1'; }
+                                }
+                                return '0';
+                            })();
+                            """.trimIndent(),
+                            1500L,
+                        )
+                    }
+                }
+
+                if (aboutDialogText.isNotBlank()) {
+                    AppLogger.success("WebView", "مودال «درباره این حساب» خوانده شد")
+                }
+                // Grab any new payloads triggered by opening About this account (e.g. Bloks / GraphQL)
+                val extraRaw = evalJsString(
+                    wv,
+                    "JSON.stringify((window.__igCapturedPayloads || []).slice(0, 100));",
+                    1800L,
+                ).orEmpty()
+                val extraList = runCatching {
+                    val arr = JSONArray(extraRaw)
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val s = arr.optString(i)
+                            if (s.isNotBlank() && s !in snap!!.capturedApiPayloads) add(s)
+                        }
+                    }
+                }.getOrDefault(emptyList())
+                snap = snap.copy(
+                    aboutDialogText = aboutDialogText,
+                    capturedApiPayloads = snap.capturedApiPayloads + extraList,
+                )
+            }
+
             if (snap != null) {
                 AppLogger.info(
                     "WebView",
@@ -694,37 +770,41 @@ class WebViewInstagramBridge private constructor(
     }
 
     private suspend fun dismissBlockingDialogs(wv: WebView) {
-        evalJsString(
-            wv,
-            """
-            (function(){
-                var dialogs = document.querySelectorAll('[role="dialog"]');
-                for (var d = 0; d < dialogs.length; d++) {
-                    var dlg = dialogs[d];
-                    // Never close a New Message / Share recipient search dialog
-                    if (dlg.querySelector('input[name="queryBox"], input[placeholder*="Search"], input[placeholder*="جستجو"]')) {
-                        continue;
-                    }
-                    var btns = dlg.querySelectorAll('button, [role="button"]');
-                    for (var i = 0; i < btns.length; i++) {
-                        var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim();
-                        if (/^(not now|cancel|skip|close|dismiss|later|بعداً|الان نه|رد کردن|لغو|بستن)$/i.test(t) ||
-                            /turn on notifications|save info|save your login/i.test(dlg.innerText || '') && /not now|بعداً|الان نه/i.test(t)) {
-                            btns[i].click();
-                            return 'dismissed:' + t;
+        for (attempt in 0 until 2) {
+            val res = evalJsString(
+                wv,
+                """
+                (function(){
+                    var dialogs = document.querySelectorAll('[role="dialog"]');
+                    for (var d = 0; d < dialogs.length; d++) {
+                        var dlg = dialogs[d];
+                        // Never close a New Message / Share recipient search dialog
+                        if (dlg.querySelector('input[name="queryBox"], input[placeholder*="Search"], input[placeholder*="جستجو"]')) {
+                            continue;
+                        }
+                        var btns = dlg.querySelectorAll('button, [role="button"]');
+                        for (var i = 0; i < btns.length; i++) {
+                            var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').replace(/[\u200e\u200f\u200c]/g, '').trim();
+                            if (/^(not now|maybe later|turn off|cancel|skip|close|dismiss|later|continue|بعدا|بعداً|فعلا نه|فعلاً نه|الان نه|نه الان|متوجه شدم|صرف نظر|رد کردن|لغو|بستن)$/i.test(t) ||
+                                (/turn on notifications|save info|save your login|اعلان/i.test(dlg.innerText || '') && /not now|بعداً|بعدا|الان نه/i.test(t))) {
+                                btns[i].click();
+                                return 'dismissed:' + t;
+                            }
+                        }
+                        var closeSvg = dlg.querySelector('svg[aria-label="Close"], svg[aria-label="بستن"]');
+                        if (closeSvg && /pin|encrypt|code|رمزگذاری|کد/i.test(dlg.innerText || '')) {
+                            (closeSvg.closest('[role="button"], button') || closeSvg).click();
+                            return 'closed_e2ee';
                         }
                     }
-                    var closeSvg = dlg.querySelector('svg[aria-label="Close"], svg[aria-label="بستن"]');
-                    if (closeSvg && /pin|encrypt|code|رمزگذاری|کد/i.test(dlg.innerText || '')) {
-                        (closeSvg.closest('[role="button"], button') || closeSvg).click();
-                        return 'closed_e2ee';
-                    }
-                }
-                return 'none';
-            })();
-            """.trimIndent(),
-            1800L,
-        )
+                    return 'none';
+                })();
+                """.trimIndent(),
+                1800L,
+            )
+            if (res.isNullOrBlank() || res == "none") break
+            kotlinx.coroutines.delay(450L)
+        }
     }
 
     /**
@@ -843,32 +923,43 @@ class WebViewInstagramBridge private constructor(
                 }
             }
 
-            // Strategy 3: Fallback to /direct/inbox/ -> click New Message -> search username -> Chat
+            // Strategy 2.5 & Strategy 3: /direct/new/ directly OR /direct/inbox/ -> Compose -> search username -> Chat
             if (!composerReady && cleanTarget.isNotBlank()) {
-                val inboxLoaded = navigateAndWait(wv, "https://www.instagram.com/direct/inbox/", 20000L)
-                if (inboxLoaded != null && !inboxLoaded.contains("accounts/login", ignoreCase = true)) {
-                    kotlinx.coroutines.delay(2000L)
+                val composeEntryUrls = listOf(
+                    "https://www.instagram.com/direct/new/",
+                    "https://www.instagram.com/direct/inbox/",
+                )
+                for (entryUrl in composeEntryUrls) {
+                    if (composerReady) break
+                    val loadedEntry = navigateAndWait(wv, entryUrl, 20000L) ?: continue
+                    if (loadedEntry.contains("accounts/login", ignoreCase = true)) {
+                        return@withLock WebViewDmSendResult(sent = false, error = "نیاز به ورود مجدد به اینستاگرام در مرورگر")
+                    }
+                    kotlinx.coroutines.delay(1800L)
                     dismissBlockingDialogs(wv)
-                    evalJsString(
-                        wv,
-                        """
-                        (function(){
-                            var b = document.querySelector('[aria-label*="New message"], [aria-label*="پیام جدید"], a[href*="/direct/new"], svg[aria-label*="New message"]');
-                            if (b) { (b.closest('[role="button"], button, a') || b).click(); return 'opened_compose'; }
-                            var all = document.querySelectorAll('[role="button"], button, a');
-                            for (var i = 0; i < all.length; i++) {
-                                var t = (all[i].innerText || all[i].getAttribute('aria-label') || '').trim();
-                                if (/^(send message|new message|ارسال پیام|پیام جدید)$/i.test(t)) {
-                                    all[i].click();
-                                    return 'opened_compose';
+                    if (!entryUrl.contains("/direct/new/")) {
+                        evalJsString(
+                            wv,
+                            """
+                            (function(){
+                                var b = document.querySelector('[aria-label*="New message"], [aria-label*="پیام جدید"], a[href*="/direct/new"], svg[aria-label*="New message"]');
+                                if (b) { (b.closest('[role="button"], button, a') || b).click(); return 'opened_compose'; }
+                                var all = document.querySelectorAll('[role="button"], button, a');
+                                for (var i = 0; i < all.length; i++) {
+                                    var t = (all[i].innerText || all[i].getAttribute('aria-label') || '').replace(/[\u200c\u200e\u200f]/g, '').trim();
+                                    if (/^(send message|new message|ارسال پیام|پیام جدید)$/i.test(t)) {
+                                        all[i].click();
+                                        return 'opened_compose';
+                                    }
                                 }
-                            }
-                            return 'none';
-                        })();
-                        """.trimIndent(),
-                        2000L,
-                    )
-                    kotlinx.coroutines.delay(1400L)
+                                return 'none';
+                            })();
+                            """.trimIndent(),
+                            2000L,
+                        )
+                        kotlinx.coroutines.delay(1200L)
+                    }
+
                     val typedQuery = evalJsString(
                         wv,
                         """
@@ -877,6 +968,10 @@ class WebViewInstagramBridge private constructor(
                             var inp = document.querySelector('input[name="queryBox"], [role="dialog"] input[type="text"], [role="dialog"] input, input[placeholder*="Search"], input[placeholder*="جستجو"]');
                             if (!inp) return 'no_input';
                             inp.focus();
+                            try {
+                                var tracker = inp._valueTracker;
+                                if (tracker) tracker.setValue('');
+                            } catch (e) {}
                             var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
                             setter.call(inp, uname);
                             inp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -888,38 +983,42 @@ class WebViewInstagramBridge private constructor(
                     ).orEmpty()
 
                     if (typedQuery == "typed") {
-                        kotlinx.coroutines.delay(2300L)
-                        val selectRes = evalJsString(
-                            wv,
-                            """
-                            (function(){
-                                var targetLower = ${JSONObject.quote(cleanTarget.lowercase())};
-                                var rows = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] label, [role="option"], [role="listitem"]');
-                                for (var i = 0; i < rows.length; i++) {
-                                    if (rows[i].querySelector('input[type="text"], input[name="queryBox"]')) continue;
-                                    var txt = (rows[i].innerText || '').trim().toLowerCase();
-                                    if (!txt) continue;
-                                    var lines = txt.split('\n').map(function(s){ return s.trim().replace(/^@/, ''); });
-                                    if (lines.indexOf(targetLower) >= 0) {
-                                        var cb = rows[i].querySelector('input[type="checkbox"], input[type="radio"]');
-                                        if (cb) cb.click();
-                                        rows[i].click();
-                                        return 'picked_exact';
+                        var selectRes = "not_picked"
+                        for (pollStep in 0 until 7) {
+                            kotlinx.coroutines.delay(if (pollStep == 0) 1100L else 650L)
+                            selectRes = evalJsString(
+                                wv,
+                                """
+                                (function(){
+                                    var targetLower = ${JSONObject.quote(cleanTarget.lowercase())};
+                                    var rows = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] label, [role="option"], [role="listitem"], main [role="button"], main label');
+                                    for (var i = 0; i < rows.length; i++) {
+                                        if (rows[i].querySelector('input[type="text"], input[name="queryBox"]')) continue;
+                                        var txt = (rows[i].innerText || '').trim().toLowerCase();
+                                        if (!txt) continue;
+                                        var lines = txt.split('\n').map(function(s){ return s.trim().replace(/^@/, ''); });
+                                        if (lines.indexOf(targetLower) >= 0) {
+                                            var cb = rows[i].querySelector('input[type="checkbox"], input[type="radio"]');
+                                            if (cb) cb.click();
+                                            rows[i].click();
+                                            return 'picked_exact';
+                                        }
                                     }
-                                }
-                                for (var j = 0; j < rows.length; j++) {
-                                    if (rows[j].querySelector('input[type="text"], input[name="queryBox"]')) continue;
-                                    var txt2 = (rows[j].innerText || '').trim().toLowerCase();
-                                    if (txt2.indexOf(targetLower) >= 0 && txt2.length < 100) {
-                                        rows[j].click();
-                                        return 'picked_partial';
+                                    for (var j = 0; j < rows.length; j++) {
+                                        if (rows[j].querySelector('input[type="text"], input[name="queryBox"]')) continue;
+                                        var txt2 = (rows[j].innerText || '').trim().toLowerCase();
+                                        if (txt2.indexOf(targetLower) >= 0 && txt2.length < 110) {
+                                            rows[j].click();
+                                            return 'picked_partial';
+                                        }
                                     }
-                                }
-                                return 'not_picked';
-                            })();
-                            """.trimIndent(),
-                            2500L,
-                        ).orEmpty()
+                                    return 'not_picked';
+                                })();
+                                """.trimIndent(),
+                                2000L,
+                            ).orEmpty()
+                            if (selectRes.startsWith("picked")) break
+                        }
 
                         if (selectRes.startsWith("picked")) {
                             kotlinx.coroutines.delay(750L)
@@ -929,8 +1028,8 @@ class WebViewInstagramBridge private constructor(
                                 (function(){
                                     var btns = document.querySelectorAll('[role="dialog"] [role="button"], [role="dialog"] button, [role="button"], button');
                                     for (var i = 0; i < btns.length; i++) {
-                                        var t = (btns[i].innerText || '').trim();
-                                        if (/^(chat|next|گفتگو|بعدی|شروع چت)$/i.test(t)) {
+                                        var t = (btns[i].innerText || '').replace(/[\u200c\u200e\u200f]/g, '').trim();
+                                        if (/^(chat|next|create chat|گفتگو|بعدی|شروع چت)$/i.test(t)) {
                                             btns[i].click();
                                             return 'clicked_chat';
                                         }
@@ -1018,7 +1117,7 @@ class WebViewInstagramBridge private constructor(
                 (function(){
                     var sendBtns = document.querySelectorAll('[role="button"], button');
                     for (var i = 0; i < sendBtns.length; i++) {
-                        var t = (sendBtns[i].innerText || sendBtns[i].getAttribute('aria-label') || '').trim();
+                        var t = (sendBtns[i].innerText || sendBtns[i].getAttribute('aria-label') || '').replace(/[\u200c\u200e\u200f]/g, '').trim();
                         if (/^(send|ارسال)$/i.test(t)) {
                             sendBtns[i].click();
                             return 'clicked_send';
@@ -1042,33 +1141,41 @@ class WebViewInstagramBridge private constructor(
                 2500L,
             )
 
-            kotlinx.coroutines.delay(1600L)
+            var sentConfirmed = false
+            var finalTid = resolvedThreadId
+            val checkSnippet = messageText.take(24)
+            for (vStep in 0 until 5) {
+                kotlinx.coroutines.delay(if (vStep == 0) 1100L else 600L)
+                val verifyJson = evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        var box = document.querySelector('div[role="textbox"][contenteditable="true"], div[contenteditable="true"], textarea');
+                        var remaining = box ? (box.innerText || box.value || '').trim() : '';
+                        var href = window.location.href || '';
+                        var m = href.match(/\/direct\/t\/(\d+)/);
+                        var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                        return JSON.stringify({
+                            remainingLen: remaining.length,
+                            threadId: m ? m[1] : '',
+                            hasBodySnippet: bodyTxt.indexOf(${JSONObject.quote(checkSnippet)}) >= 0
+                        });
+                    })();
+                    """.trimIndent(),
+                    2000L,
+                )
+                val vObj = runCatching { JSONObject(verifyJson ?: "{}") }.getOrNull()
+                val tCandidate = vObj?.optString("threadId").orEmpty()
+                if (tCandidate.isNotBlank()) finalTid = tCandidate
+                val cleared = (vObj?.optInt("remainingLen", 99) ?: 99) <= 2
+                val appeared = vObj?.optBoolean("hasBodySnippet", false) == true
+                if (cleared || appeared) {
+                    sentConfirmed = true
+                    break
+                }
+            }
 
-            val verifyJson = evalJsString(
-                wv,
-                """
-                (function(){
-                    var box = document.querySelector('div[role="textbox"][contenteditable="true"], div[contenteditable="true"], textarea');
-                    var remaining = box ? (box.innerText || box.value || '').trim() : '';
-                    var href = window.location.href || '';
-                    var m = href.match(/\/direct\/t\/(\d+)/);
-                    var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
-                    return JSON.stringify({
-                        remainingLen: remaining.length,
-                        threadId: m ? m[1] : '',
-                        hasBodySnippet: bodyTxt.indexOf(${JSONObject.quote(messageText.take(24))}) >= 0
-                    });
-                })();
-                """.trimIndent(),
-                2000L,
-            )
-            val vObj = runCatching { JSONObject(verifyJson ?: "{}") }.getOrNull()
-            val finalTid = vObj?.optString("threadId").orEmpty().ifBlank { resolvedThreadId }
-            val cleared = (vObj?.optInt("remainingLen", 99) ?: 99) == 0
-            val appeared = vObj?.optBoolean("hasBodySnippet", false) == true
-            val sent = cleared || appeared
-
-            if (sent) {
+            if (sentConfirmed) {
                 AppLogger.success("WebViewDM", "پیام از طریق رابط وب دایرکت ارسال شد", "@$cleanTarget | thread=$finalTid")
                 WebViewDmSendResult(sent = true, threadId = finalTid)
             } else {
@@ -1218,8 +1325,23 @@ class WebViewInstagramBridge private constructor(
             val sharedPostUrlsByThreadId = mutableMapOf<String, List<String>>()
 
             suspend fun readCurrentlyOpenThread(uname: String, fallbackTid: String): String {
-                kotlinx.coroutines.delay(2400L)
-                dismissBlockingDialogs(wv)
+                for (poll in 0 until 8) {
+                    kotlinx.coroutines.delay(if (poll == 0) 900L else 600L)
+                    if (poll == 0 || poll == 2) dismissBlockingDialogs(wv)
+                    val probeCount = evalJsString(
+                        wv,
+                        """
+                        (function(){
+                            var scroller = document.querySelector('[role="grid"], [role="main"] div[style*="overflow"]');
+                            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                            return String(document.querySelectorAll('[role="row"], [role="gridcell"], a[href*="/p/"], a[href*="/reel/"]').length);
+                        })();
+                        """.trimIndent(),
+                        1600L,
+                    )?.toIntOrNull() ?: 0
+                    if (probeCount >= 2 && poll >= 2) break
+                }
+
                 val readThreadJs = """
                     (function(){
                         try {
@@ -1227,11 +1349,25 @@ class WebViewInstagramBridge private constructor(
                             var m = href.match(/\/direct\/t\/(\d+)/);
                             var tid = m ? m[1] : '';
                             var urls = [];
-                            var seenUrl = {};
-                            var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
-                            for (var i = 0; i < anchors.length; i++) {
-                                var h = anchors[i].href || anchors[i].getAttribute('href') || '';
-                                if (h && !seenUrl[h]) { seenUrl[h] = true; urls.push(h); }
+                            var rows = document.querySelectorAll('[role="row"], [role="gridcell"]');
+                            if (rows.length > 0) {
+                                for (var r = 0; r < rows.length; r++) {
+                                    var rowSeen = {};
+                                    var rowAnchors = rows[r].querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
+                                    for (var aIdx = 0; aIdx < rowAnchors.length; aIdx++) {
+                                        var rh = rowAnchors[aIdx].href || rowAnchors[aIdx].getAttribute('href') || '';
+                                        if (rh && !rowSeen[rh]) {
+                                            rowSeen[rh] = true;
+                                            urls.push(rh);
+                                        }
+                                    }
+                                }
+                            } else {
+                                var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
+                                for (var i = 0; i < anchors.length; i++) {
+                                    var h = anchors[i].href || anchors[i].getAttribute('href') || '';
+                                    if (h) urls.push(h);
+                                }
                             }
                             var msgs = [];
                             var seenMsg = {};
@@ -1243,11 +1379,19 @@ class WebViewInstagramBridge private constructor(
                                     msgs.push(t);
                                 }
                             }
+                            var payloads = (window.__igCapturedPayloads || []).slice(0, 100);
+                            var scripts = document.querySelectorAll('script[type="application/json"]');
+                            for (var s = 0; s < scripts.length && payloads.length < 130; s++) {
+                                var st = scripts[s].textContent || '';
+                                if (st.length > 60 && (st.indexOf('xma') >= 0 || st.indexOf('thread') >= 0 || st.indexOf('shortcode') >= 0 || st.indexOf('code') >= 0)) {
+                                    payloads.push(st);
+                                }
+                            }
                             return JSON.stringify({
                                 threadId: tid,
                                 urls: urls,
-                                msgs: msgs.slice(-30),
-                                payloads: (window.__igCapturedPayloads || []).slice(0, 100)
+                                msgs: msgs.slice(-40),
+                                payloads: payloads
                             });
                         } catch (e) {
                             return '{}';
@@ -1269,7 +1413,7 @@ class WebViewInstagramBridge private constructor(
                 }
                 if (urlList.isNotEmpty()) {
                     val existing = sharedPostUrlsByThreadId.getOrPut(actualTid) { mutableListOf() }.toMutableList()
-                    urlList.forEach { if (it !in existing) existing.add(it) }
+                    existing.addAll(urlList)
                     sharedPostUrlsByThreadId[actualTid] = existing
                 }
 
@@ -1358,6 +1502,137 @@ class WebViewInstagramBridge private constructor(
                 threadMessagesByThreadId = threadMessagesByThreadId,
                 sharedPostUrlsByThreadId = sharedPostUrlsByThreadId,
             )
+        }
+    }
+
+    /**
+     * Opens a comment permalink in WebView, clicks the comment's likes count to open the likers modal,
+     * and collects captured XHR payloads + visible liker usernames.
+     */
+    suspend fun fetchCommentLikersViaWebUi(
+        commentUrl: String,
+        commentId: String,
+        commentUsername: String,
+        cookieHeader: String,
+        userAgent: String = "",
+    ): WebViewCommentLikersResult {
+        if (!InstagramUrlParser.isSafeInstagramHttpsUrl(commentUrl)) return WebViewCommentLikersResult()
+        return mutex.withLock {
+            withContext(Dispatchers.Main) {
+                syncCookiesToManager(cookieHeader)
+            }
+            val wv = ensureWebViewOnMain(userAgent)
+            val loaded = navigateAndWait(wv, commentUrl, 18000L) ?: return@withLock WebViewCommentLikersResult()
+            if (loaded.contains("accounts/login", ignoreCase = true)) return@withLock WebViewCommentLikersResult()
+
+            kotlinx.coroutines.delay(1800L)
+            dismissBlockingDialogs(wv)
+
+            val clickLikesJs = """
+                (function(){
+                    var cid = ${JSONObject.quote(commentId)};
+                    var uname = ${JSONObject.quote(commentUsername.lowercase())};
+                    var targetedLink = cid ? document.querySelector('a[href*="/c/' + cid + '"]') : null;
+                    var container = targetedLink ? (targetedLink.closest('li, ul, div[role="button"], div') || document) : document;
+                    var candidates = container.querySelectorAll('a[href*="liked_by"], button, [role="button"], span');
+                    for (var i = 0; i < candidates.length; i++) {
+                        var t = (candidates[i].innerText || '').trim();
+                        if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(t) || /^(1\s*like|1\s*پسند)$/i.test(t)) {
+                            (candidates[i].closest('a, button, [role="button"]') || candidates[i]).click();
+                            return 'clicked_targeted:' + t;
+                        }
+                    }
+                    var all = document.querySelectorAll('a[href*="/c/' + cid + '"], li, div');
+                    for (var j = 0; j < all.length; j++) {
+                        var blockTxt = (all[j].innerText || '').toLowerCase();
+                        if (uname && blockTxt.indexOf(uname) >= 0 && blockTxt.length < 400) {
+                            var subBtns = all[j].querySelectorAll('button, [role="button"], span, a');
+                            for (var k = 0; k < subBtns.length; k++) {
+                                var st = (subBtns[k].innerText || '').trim();
+                                if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(st)) {
+                                    (subBtns[k].closest('a, button, [role="button"]') || subBtns[k]).click();
+                                    return 'clicked_uname:' + st;
+                                }
+                            }
+                        }
+                    }
+                    return 'not_clicked';
+                })();
+            """.trimIndent()
+
+            val clickRes = evalJsString(wv, clickLikesJs, 2500L).orEmpty()
+            if (clickRes.startsWith("clicked_")) {
+                kotlinx.coroutines.delay(1600L)
+            }
+
+            val scrapeRaw = evalJsString(
+                wv,
+                """
+                (function(){
+                    var users = [];
+                    var seen = {};
+                    var dialogs = document.querySelectorAll('[role="dialog"]');
+                    for (var d = 0; d < dialogs.length; d++) {
+                        var links = dialogs[d].querySelectorAll('a[href^="/"]');
+                        for (var i = 0; i < links.length; i++) {
+                            var href = links[i].getAttribute('href') || '';
+                            var m = href.match(/^\/([A-Za-z0-9._]{2,35})\/?$/);
+                            if (!m) continue;
+                            var uname = m[1];
+                            if (/^(explore|p|reel|tv|direct|accounts|stories)$/i.test(uname)) continue;
+                            if (seen[uname.toLowerCase()]) continue;
+                            seen[uname.toLowerCase()] = true;
+                            var row = links[i].closest('div[role="button"], div') || links[i].parentElement;
+                            var img = row ? row.querySelector('img') : null;
+                            var rowLines = row ? (row.innerText || '').split('\n').map(function(s){ return s.trim(); }).filter(Boolean) : [];
+                            var fullName = '';
+                            for (var l = 0; l < rowLines.length; l++) {
+                                if (rowLines[l].toLowerCase() !== uname.toLowerCase() && !/^(follow|following|دنبال کردن|دنبال شده)$/i.test(rowLines[l])) {
+                                    fullName = rowLines[l];
+                                    break;
+                                }
+                            }
+                            users.push({
+                                username: uname,
+                                fullName: fullName,
+                                profilePicUrl: img ? (img.currentSrc || img.src || '') : ''
+                            });
+                        }
+                    }
+                    return JSON.stringify({
+                        users: users,
+                        payloads: (window.__igCapturedPayloads || []).slice(0, 100)
+                    });
+                })();
+                """.trimIndent(),
+                3000L,
+            ).orEmpty()
+
+            val parsedObj = runCatching { JSONObject(scrapeRaw) }.getOrNull() ?: JSONObject()
+            val usersArr = parsedObj.optJSONArray("users") ?: JSONArray()
+            val domUsers = buildList {
+                for (i in 0 until usersArr.length()) {
+                    val u = usersArr.optJSONObject(i) ?: continue
+                    val uname = u.optString("username")
+                    if (uname.isNotBlank()) {
+                        add(
+                            WebViewCommentLiker(
+                                username = uname,
+                                fullName = u.optString("fullName"),
+                                profilePicUrl = u.optString("profilePicUrl"),
+                            ),
+                        )
+                    }
+                }
+            }
+            val payArr = parsedObj.optJSONArray("payloads") ?: JSONArray()
+            val payloads = buildList {
+                for (i in 0 until payArr.length()) {
+                    val p = payArr.optString(i)
+                    if (p.isNotBlank()) add(p)
+                }
+            }
+            WebViewCommentLikersResult(users = domUsers, capturedPayloads = payloads)
         }
     }
 

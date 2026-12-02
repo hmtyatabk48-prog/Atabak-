@@ -105,7 +105,7 @@ object InstagramUrlParser {
     }
 
     fun parseProfileInput(rawInput: String): ProfileLookupTarget? {
-        val trimmed = stripBidiAndSpaces(rawInput)
+        val trimmed = InstagramProfileTextParser.normalizeDigits(stripBidiAndSpaces(rawInput))
         if (trimmed.isEmpty()) return null
 
         if (NUMERIC_USER_ID_REGEX.matches(trimmed)) {

@@ -213,6 +213,8 @@ data class PairedDmPartner(
     val lastMessageAtMillis: Long = 0L,
     val verifiedAtMillis: Long = 0L,
     val baselinePostKeys: String = "",
+    val welcomeDmSent: Boolean = false,
+    val dmDeliveryError: String = "",
 )
 
 data class ExtractionQueueItem(
@@ -228,7 +230,27 @@ data class ExtractionQueueItem(
     val errorMessage: String?,
     val createdAtMillis: Long,
     val completedAtMillis: Long?,
+    val sourceThreadId: String = "",
+    val dmReplySent: Boolean = false,
 )
+
+enum class RefreshIntervalUnit(val labelFa: String, val multiplierSeconds: Long) {
+    SECONDS("ثانیه", 1L),
+    MINUTES("دقیقه", 60L),
+    HOURS("ساعت", 3600L),
+}
+
+data class RssRefreshConfig(
+    val amount: Int = 2,
+    val unit: RefreshIntervalUnit = RefreshIntervalUnit.HOURS,
+) {
+    val safeAmount: Int
+        get() = if (unit == RefreshIntervalUnit.SECONDS) amount.coerceIn(10, 3600) else amount.coerceIn(1, 720)
+
+    fun intervalMillis(): Long = safeAmount.toLong() * unit.multiplierSeconds * 1000L
+
+    fun formatFa(): String = "هر $safeAmount ${unit.labelFa}"
+}
 
 data class MonitoredHashtag(
     val tagName: String,

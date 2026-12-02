@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.PersonSearch
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +89,7 @@ fun PostMetadataCard(
     meta: PostMetadata,
     onInspectOwner: (String) -> Unit,
     onCopyPostUrl: (String) -> Unit,
+    onWatchMedia: ((PostMetadata) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -223,6 +226,21 @@ fun PostMetadataCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("کپی لینک پست", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (onWatchMedia != null) {
+                FilledTonalButton(
+                    onClick = { onWatchMedia(meta) },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = if (meta.isVideo) Icons.Rounded.PlayCircle else Icons.Rounded.Image,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (meta.isVideo) "پخش ویدیو / ریلز در برنامه" else "مشاهده کامل تصویر پست")
                 }
             }
         }
@@ -472,16 +490,15 @@ fun ProfileInfoDetailsCard(
                     onCopy = { copyText("تعداد تغییر آیدی", profile.formerUsernamesCountLabel) },
                 )
 
-                if (profile.accountCountryLabel.isNotBlank()) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    CopyableInfoRow(
-                        icon = Icons.Rounded.LocationOn,
-                        label = "موقعیت / کشور پیج",
-                        value = profile.accountCountryLabel,
-                        isLtr = false,
-                        onCopy = { copyText("موقعیت پیج", profile.accountCountryLabel) },
-                    )
-                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                val countryText = profile.accountCountryLabel.ifBlank { "توسط اینستاگرام منتشر نشده" }
+                CopyableInfoRow(
+                    icon = Icons.Rounded.LocationOn,
+                    label = "کشور مدیریت‌کننده پیج",
+                    value = countryText,
+                    isLtr = false,
+                    onCopy = { copyText("کشور مدیریت‌کننده پیج", countryText) },
+                )
 
                 if (profile.publicPhone.isNotBlank()) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))

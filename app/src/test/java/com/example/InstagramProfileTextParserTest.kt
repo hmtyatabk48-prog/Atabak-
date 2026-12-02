@@ -89,9 +89,33 @@ class InstagramProfileTextParserTest {
             مهر ۱۳۹۹
             نام‌های کاربری قبلی
             ۲
+            حساب مستقر در
+            توسط اینستاگرام منتشر نشده
             """.trimIndent(),
         )
         assertEquals("مهر 1399", fa.dateJoinedLabel)
         assertEquals("2 بار", fa.formerUsernamesCountLabel)
+        assertEquals("توسط اینستاگرام منتشر نشده", fa.accountCountryLabel)
+
+        val notSharedEn = InstagramProfileTextParser.extractAboutAccountFromDialogText(
+            """
+            About this account
+            Date joined
+            August 2021
+            Account based in
+            Not shared
+            Former usernames
+            None
+            """.trimIndent(),
+        )
+        assertEquals("August 2021", notSharedEn.dateJoinedLabel)
+        assertEquals("0 بار", notSharedEn.formerUsernamesCountLabel)
+        assertEquals("توسط اینستاگرام منتشر نشده", notSharedEn.accountCountryLabel)
+    }
+
+    @Test
+    fun stripsBidiMarkersAndNormalizesNumericId() {
+        val raw = "\u200F۱۷۳\u202A۵۶۰\u202C۴۲۰\u200E"
+        assertEquals("173560420", InstagramProfileTextParser.normalizeDigits(raw))
     }
 }

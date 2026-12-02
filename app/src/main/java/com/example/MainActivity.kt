@@ -32,6 +32,7 @@ import com.example.ui.screens.AccountsScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.DmQueueScreen
 import com.example.ui.screens.ExtractScreen
+import com.example.ui.screens.ExtractedPostsScreen
 import com.example.ui.screens.HashtagMonitorScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InfoGatherScreen
@@ -60,6 +61,7 @@ object AppRoutes {
     const val ROUTE_INFO_GATHER = "info_gather"
     const val ROUTE_DM_QUEUE = "dm_queue"
     const val ROUTE_HASHTAG_MONITOR = "hashtag_monitor"
+    const val ROUTE_EXTRACTED_POSTS = "extracted_posts"
     const val ROUTE_LOGS = "logs"
 }
 
@@ -324,6 +326,9 @@ fun InstaCommentRoot(
                 onOpenHashtagMonitor = {
                     navController.navigate(AppRoutes.ROUTE_HASHTAG_MONITOR)
                 },
+                onOpenExtractedPosts = {
+                    navController.navigate(AppRoutes.ROUTE_EXTRACTED_POSTS)
+                },
                 onOpenAccounts = {
                     viewModel.clearLoginError()
                     navController.navigate(AppRoutes.ROUTE_ACCOUNTS)
@@ -414,6 +419,7 @@ fun InstaCommentRoot(
                     viewModel.performSearch(url)
                 },
                 onInspectProfile = viewModel::inspectProfile,
+                onRefreshMedia = viewModel::refreshPostMetadataForBatch,
                 onNavigateBack = { navController.popBackStack() },
             )
         }
@@ -465,6 +471,7 @@ fun InstaCommentRoot(
                 onPairSubmit = automationViewModel::pairUsernamesFromInput,
                 onConfirmPartner = automationViewModel::confirmPartnerVerified,
                 onResendCode = automationViewModel::resendPairingCode,
+                onResendWelcomeDm = automationViewModel::resendWelcomeConfirmationDm,
                 onDeletePartner = automationViewModel::deletePartner,
                 onScanInbox = { automationViewModel.scanDmInboxAndEnqueue(autoStartQueue = true) },
                 onManualPostUrlChange = automationViewModel::updateManualQueueUrl,
@@ -496,12 +503,27 @@ fun InstaCommentRoot(
                 onToggleActive = automationViewModel::toggleHashtagActive,
                 onDeleteTag = automationViewModel::deleteMonitoredHashtag,
                 onRefreshNow = automationViewModel::refreshMonitoredHashtagsNow,
+                onRefreshAmountChange = automationViewModel::updateRefreshAmountInput,
+                onRefreshUnitChange = automationViewModel::updateRefreshUnit,
+                onApplyRefreshConfig = automationViewModel::applyRefreshConfig,
                 onTelegramTokenChange = { automationViewModel.updateTelegramFields(token = it) },
                 onTelegramChatIdChange = { automationViewModel.updateTelegramFields(chatId = it) },
                 onTelegramEnabledChange = { automationViewModel.updateTelegramFields(enabled = it) },
                 onSaveAndTestTelegram = automationViewModel::saveAndTestTelegram,
                 onInspectOwner = viewModel::inspectProfile,
                 onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_EXTRACTED_POSTS) {
+            ExtractedPostsScreen(
+                batches = recentBatches,
+                onOpenBatchResults = { batchId ->
+                    navController.navigate("${AppRoutes.ROUTE_RESULTS}/$batchId")
+                },
+                onDeleteBatch = viewModel::deleteBatch,
+                onRefreshMedia = viewModel::refreshPostMetadataForBatch,
                 onNavigateBack = { navController.popBackStack() },
             )
         }

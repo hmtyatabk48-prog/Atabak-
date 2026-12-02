@@ -598,6 +598,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         recomputeResultsAsync()
     }
 
+    suspend fun refreshPostMetadataForBatch(batch: ExtractionBatch): PostMetadata? {
+        val account = accountState.value ?: return batch.postMetadata
+        val parsed = InstagramUrlParser.parsePostOrCommentUrl(batch.postUrl) ?: return batch.postMetadata
+        val freshMeta = runCatching { apiClient.fetchPostMetadata(parsed, account) }.getOrNull()
+            ?: return batch.postMetadata
+        withContext(Dispatchers.IO) {
+            val fullBatch = historyRepository.loadBatchWithItems(batch.batchId) ?: return@withContext
+            historyRepository.saveBatch(fullBatch.copy(postMetadata = freshMeta))
+        }
+        if (_resultsState.value.batch?.batchId == batch.batchId) {
+            _resultsState.update { state ->
+                state.copy(batch = state.batch?.copy(postMetadata = freshMeta))
+            }
+        }
+        return freshMeta
+    }
+
     private fun recomputeResultsAsync() {
         val snapshotState = _resultsState.value
         val batch = snapshotState.batch ?: return

@@ -28,6 +28,7 @@ object InstagramProfileTextParser {
                 in '٠'..'٩' -> sb.append(('0'.code + (ch.code - '٠'.code)).toChar())
                 '٬', '،' -> sb.append(',')
                 '٫' -> sb.append('.')
+                '\u200E', '\u200F', in '\u202A'..'\u202E', in '\u2066'..'\u2069' -> Unit
                 else -> sb.append(ch)
             }
         }
@@ -100,7 +101,7 @@ object InstagramProfileTextParser {
         var country = ""
 
         val monthYearRegex = Regex(
-            "(?:January|February|March|April|May|June|July|August|September|October|November|December)\\s+20\\d{2}",
+            "(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\\s+20\\d{2}",
             RegexOption.IGNORE_CASE,
         )
         val persianDateRegex = Regex(
@@ -114,26 +115,38 @@ object InstagramProfileTextParser {
             if (dateJoined.isBlank() &&
                 (line.contains("Date joined", ignoreCase = true) ||
                     line.contains("تاریخ پیوستن") ||
-                    line.contains("تاریخ عضویت"))
+                    line.contains("تاریخ عضویت") ||
+                    line.contains("سال ساخت"))
             ) {
                 val combined = "$line $nextLine"
                 dateJoined = monthYearRegex.find(combined)?.value
                     ?: persianDateRegex.find(combined)?.value
                     ?: Regex("\\b20\\d{2}\\b|\\b13[89]\\d\\b|\\b14[01]\\d\\b").find(combined)?.value
-                    ?: nextLine.takeIf { it.isNotBlank() && it.length <= 40 && !it.contains("Former", ignoreCase = true) }.orEmpty()
+                    ?: nextLine.takeIf {
+                        it.isNotBlank() &&
+                            it.length <= 42 &&
+                            !it.contains("Former", ignoreCase = true) &&
+                            !it.contains("Account based", ignoreCase = true) &&
+                            !it.contains("حساب مستقر")
+                    }.orEmpty()
             }
 
             if (formerCount.isBlank() &&
                 (line.contains("Former usernames", ignoreCase = true) ||
                     line.contains("نام‌های کاربری قبلی") ||
                     line.contains("نام کاربری قبلی") ||
-                    line.contains("تغییر نام کاربری"))
+                    line.contains("تغییر نام کاربری") ||
+                    line.contains("تغییر آیدی"))
             ) {
                 val inlineNum = Regex("(\\d{1,3})").find(line)?.groupValues?.getOrNull(1)
                     ?: Regex("(\\d{1,3})").find(nextLine)?.groupValues?.getOrNull(1)
                 if (!inlineNum.isNullOrBlank()) {
                     formerCount = "$inlineNum بار"
-                } else if (nextLine.contains("None", ignoreCase = true) || nextLine.contains("هیچ") || nextLine.contains("ندارد")) {
+                } else if (nextLine.contains("None", ignoreCase = true) ||
+                    nextLine.contains("هیچ") ||
+                    nextLine.contains("ندارد") ||
+                    nextLine.contains("No former", ignoreCase = true)
+                ) {
                     formerCount = "0 بار"
                 }
             }
@@ -141,16 +154,25 @@ object InstagramProfileTextParser {
             if (country.isBlank() &&
                 (line.contains("Account based in", ignoreCase = true) ||
                     line.contains("حساب مستقر در") ||
+                    line.contains("کشور مدیریت") ||
+                    line.contains("موقعیت حساب") ||
                     line.contains("محل سکونت") ||
+                    line.contains("مستقر در") ||
                     line.contains("کشور"))
             ) {
                 val afterColon = line.substringAfter(":", "").trim()
                 val candidate = afterColon.ifBlank { nextLine }
-                if (candidate.isNotBlank() &&
+                if (candidate.contains("Not shared", ignoreCase = true) ||
+                    candidate.contains("منتشر نشده") ||
+                    candidate.contains("نمایش داده نشده")
+                ) {
+                    country = "توسط اینستاگرام منتشر نشده"
+                } else if (candidate.isNotBlank() &&
                     !candidate.contains("Date joined", ignoreCase = true) &&
                     !candidate.contains("Former usernames", ignoreCase = true) &&
-                    !candidate.contains("Not shared", ignoreCase = true) &&
-                    candidate.length <= 50
+                    !candidate.contains("تاریخ پیوستن") &&
+                    !candidate.contains("نام‌های کاربری قبلی") &&
+                    candidate.length <= 60
                 ) {
                     country = candidate
                 }
