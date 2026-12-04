@@ -113,6 +113,7 @@ class DmQueueMonitorWorker(
                             (msg.threadId.startsWith("web_") && msg.threadId.removePrefix("web_").equals(pUname, ignoreCase = true))
                     }
 
+                    val newlyVerifiedUserIds = mutableSetOf<String>()
                     val updatedPartners = freshPartners.map { partner ->
                         var next = partner
                         val unameLower = partner.username.lowercase()
@@ -149,13 +150,16 @@ class DmQueueMonitorWorker(
                                 val threadScanned = matchingThreadId in inbox.threadMessagesByThreadId ||
                                     matchingThreadId in inbox.threadUsersByThreadId ||
                                     matchingThreadId in inbox.threadUsernamesByThreadId
+                                val webInspected = matchingThreadId in inbox.inspectedWebThreadIds ||
+                                    "web_$unameLower" in inbox.inspectedWebThreadIds
                                 next = DmBaselineTracker.captureBaseline(
                                     partner = next,
                                     currentThreadPosts = existingThreadPosts,
                                     scanSucceededForThread = threadScanned,
                                     verifiedAtMillis = System.currentTimeMillis(),
-                                    webScanAttemptedForThread = matchingThreadId in inbox.threadMessagesByThreadId,
+                                    webScanAttemptedForThread = webInspected,
                                 )
+                                newlyVerifiedUserIds.add(next.userId)
                                 if (!next.welcomeDmSent) {
                                     val sendRes = extendedApi.sendDirectMessageToUser(
                                         targetUserId = next.userId,
@@ -165,7 +169,9 @@ class DmQueueMonitorWorker(
                                         existingThreadHint = next.threadId,
                                         maxAttempts = 3,
                                     )
+                                    val finalizedVerifyTs = maxOf(next.verifiedAtMillis, System.currentTimeMillis())
                                     next = next.copy(
+                                        verifiedAtMillis = finalizedVerifyTs,
                                         welcomeDmSent = sendRes.sent,
                                         dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
                                         threadId = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") } ?: next.threadId,
@@ -185,17 +191,23 @@ class DmQueueMonitorWorker(
                     }
 
                     val mode = automationRepo.getQueueExtractionType()
-                    updatedPartners.filter { it.isVerified }.forEach { partner ->
+                    updatedPartners.filter { it.isVerified && it.userId !in newlyVerifiedUserIds }.forEach { partner ->
                         val partnerPosts = inbox.sharedPosts.filter { belongsToPartner(it, partner) }
+                        val partnerUnameLower = partner.username.lowercase()
                         val threadScanned = partner.threadId.isNotBlank() && (
                             partner.threadId in inbox.threadMessagesByThreadId ||
                                 partner.threadId in inbox.threadUsersByThreadId ||
                                 partner.threadId in inbox.threadUsernamesByThreadId
                             )
+                        val hasApprovalAnchor = (partner.threadId.isNotBlank() && inbox.approvalAnchorFoundByThreadId[partner.threadId] == true) ||
+                            inbox.approvalAnchorFoundByThreadId["web_$partnerUnameLower"] == true
+                        val approvalServerTs = inbox.threadApprovalServerTsMillis[partner.threadId] ?: 0L
                         val delta = DmBaselineTracker.extractNewPostsForVerifiedPartner(
                             partner = partner,
                             currentThreadPosts = partnerPosts,
                             scanSucceededForThread = threadScanned || partnerPosts.isNotEmpty(),
+                            approvalAnchorFound = hasApprovalAnchor,
+                            serverApprovalTsMillis = approvalServerTs,
                         )
                         if (delta.updatedPartner != partner) {
                             automationRepo.upsertDmPartner(delta.updatedPartner)

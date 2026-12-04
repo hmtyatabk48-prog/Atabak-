@@ -82,6 +82,8 @@ data class WebViewDmScanResult(
     val threadMessagesByThreadId: Map<String, List<String>> = emptyMap(),
     val sharedPostUrlsByThreadId: Map<String, List<String>> = emptyMap(),
     val preApprovalPostUrlsByThreadId: Map<String, List<String>> = emptyMap(),
+    val inspectedThreadIds: Set<String> = emptySet(),
+    val approvalAnchorFoundByThreadId: Map<String, Boolean> = emptyMap(),
 )
 
 /**
@@ -1330,6 +1332,7 @@ class WebViewInstagramBridge private constructor(
         knownThreadIdsByUsername: Map<String, String>,
         cookieHeader: String,
         userAgent: String = "",
+        partnerFullNamesByUsername: Map<String, String> = emptyMap(),
     ): WebViewDmScanResult {
         return mutex.withLock {
             withContext(Dispatchers.Main) {
@@ -1339,6 +1342,13 @@ class WebViewInstagramBridge private constructor(
 
             val targetNamesLower = partnerUsernames.map { it.removePrefix("@").trim().lowercase() }.filter { it.isNotBlank() }.distinct()
             val targetNamesJson = JSONArray(targetNamesLower).toString()
+            val fullNamesMapObj = JSONObject().apply {
+                targetNamesLower.forEach { uname ->
+                    val fname = partnerFullNamesByUsername[uname]?.trim()?.lowercase().orEmpty()
+                    if (fname.length >= 2) put(uname, fname)
+                }
+            }
+            val fullNamesMapJson = fullNamesMapObj.toString()
 
             val latestByUsername = mutableMapOf<String, String>()
             val threadIdByUsername = mutableMapOf<String, String>()
@@ -1346,7 +1356,12 @@ class WebViewInstagramBridge private constructor(
             val allPayloads = mutableListOf<String>()
             var latestOverall = ""
 
+            suspend fun clearCapturedPayloads() {
+                evalJsString(wv, "try{window.__igCapturedPayloads=[];}catch(e){}", 800L)
+            }
+
             suspend fun scanFolderPage(folderUrl: String) {
+                clearCapturedPayloads()
                 val loaded = navigateAndWait(wv, folderUrl, 20000L) ?: return
                 if (loaded.contains("accounts/login", ignoreCase = true)) return
 
@@ -1370,6 +1385,7 @@ class WebViewInstagramBridge private constructor(
                     (function(){
                         try {
                             var targets = $targetNamesJson;
+                            var fullNames = $fullNamesMapJson;
                             var navIgnore = /^(primary|general|requests|hidden requests|messages|chats|home|search|explore|reels|notifications|create|profile|note|your note|new message|اصلی|عمومی|درخواست‌ها|درخواست‌های پیام|پیام‌ها|صفحه اصلی|جستجو|اکسپلور|ریلز|اعلان‌ها|ایجاد|پروفایل|یادداشت|یادداشت شما|پیام جدید)$/i;
                             var rows = document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="grid"] [role="button"], [role="list"] [role="button"]');
                             var previews = {};
@@ -1392,7 +1408,8 @@ class WebViewInstagramBridge private constructor(
                                 var lowerTxt = txt.toLowerCase();
                                 for (var t = 0; t < targets.length; t++) {
                                     var uname = targets[t];
-                                    if (lowerTxt.indexOf(uname) >= 0) {
+                                    var fname = fullNames[uname] || '';
+                                    if (lowerTxt.indexOf(uname) >= 0 || (fname && lowerTxt.indexOf(fname) >= 0)) {
                                         if (matchedNames.indexOf(uname) < 0) matchedNames.push(uname);
                                         if (!previews[uname]) previews[uname] = lines.slice(0, 3).join(' • ');
                                         if (tid && !threadIds[uname]) threadIds[uname] = tid;
@@ -1460,6 +1477,8 @@ class WebViewInstagramBridge private constructor(
             val threadMessagesByThreadId = mutableMapOf<String, List<String>>()
             val sharedPostUrlsByThreadId = mutableMapOf<String, List<String>>()
             val preApprovalPostUrlsByThreadId = mutableMapOf<String, List<String>>()
+            val inspectedThreadIds = mutableSetOf<String>()
+            val approvalAnchorFoundByThreadId = mutableMapOf<String, Boolean>()
 
             suspend fun readCurrentlyOpenThread(uname: String, fallbackTid: String): String {
                 for (poll in 0 until 8) {
@@ -1487,24 +1506,32 @@ class WebViewInstagramBridge private constructor(
                             var tid = m ? m[1] : '';
                             var preUrls = [];
                             var postUrls = [];
-                            var rows = document.querySelectorAll('[role="row"], [role="gridcell"]');
+                            var topRows = document.querySelectorAll('[role="row"]');
+                            var rows = topRows.length > 0 ? topRows : document.querySelectorAll('[role="gridcell"]');
+                            var confirmIdx = -1;
                             if (rows.length > 0) {
-                                // Locate the chronological boundary where confirmation or pairing code occurred
-                                var anchorIdx = -1;
+                                // Only the post-verification confirmation bubble proves pre/post separation in DOM
                                 for (var r = 0; r < rows.length; r++) {
                                     var rt = (rows[r].innerText || '');
-                                    if (rt.indexOf('صفحه شما (@') >= 0 || rt.indexOf('تأیید شد') >= 0 || rt.indexOf('کد اتصال هوشمند') >= 0) {
-                                        anchorIdx = r;
+                                    if (rt.indexOf('صفحه شما (@') >= 0 || rt.indexOf('از این پس هر پستی') >= 0) {
+                                        confirmIdx = r;
                                     }
                                 }
                                 for (var r2 = 0; r2 < rows.length; r2++) {
+                                    var rowTxt = (rows[r2].innerText || '');
+                                    // Never treat our own bot replies or system bubbles as partner-shared posts
+                                    if (rowTxt.indexOf('✅ استخراج شد') >= 0 ||
+                                        rowTxt.indexOf('صفحه شما (@') >= 0 ||
+                                        rowTxt.indexOf('کد اتصال هوشمند') >= 0) {
+                                        continue;
+                                    }
                                     var rowSeen = {};
                                     var rowAnchors = rows[r2].querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
                                     for (var aIdx = 0; aIdx < rowAnchors.length; aIdx++) {
                                         var rh = rowAnchors[aIdx].href || rowAnchors[aIdx].getAttribute('href') || '';
                                         if (rh && !rowSeen[rh]) {
                                             rowSeen[rh] = true;
-                                            if (anchorIdx >= 0 && r2 <= anchorIdx) {
+                                            if (confirmIdx >= 0 && r2 <= confirmIdx) {
                                                 preUrls.push(rh);
                                             } else {
                                                 postUrls.push(rh);
@@ -1539,6 +1566,8 @@ class WebViewInstagramBridge private constructor(
                             }
                             return JSON.stringify({
                                 threadId: tid,
+                                rowCount: rows.length,
+                                approvalAnchorFound: confirmIdx >= 0,
                                 preUrls: preUrls,
                                 urls: postUrls,
                                 msgs: msgs.slice(-40),
@@ -1551,7 +1580,10 @@ class WebViewInstagramBridge private constructor(
                 """.trimIndent()
                 val rawThread = evalJsString(wv, readThreadJs, 3500L).orEmpty()
                 val tObj = runCatching { JSONObject(rawThread) }.getOrNull() ?: return fallbackTid
-                val actualTid = tObj.optString("threadId").ifBlank { fallbackTid }.ifBlank { "web_$uname" }
+                val liveUrlTid = tObj.optString("threadId")
+                val rowCount = tObj.optInt("rowCount", 0)
+                val approvalAnchorFound = tObj.optBoolean("approvalAnchorFound", false)
+                val actualTid = liveUrlTid.ifBlank { fallbackTid }.ifBlank { "web_$uname" }
                 if (actualTid.isNotBlank() && !actualTid.startsWith("web_")) {
                     threadIdByUsername[uname] = actualTid
                 }
@@ -1601,6 +1633,13 @@ class WebViewInstagramBridge private constructor(
                         if (p.isNotBlank() && p !in allPayloads) allPayloads.add(p)
                     }
                 }
+                val actuallyInspected = rowCount > 0 || msgList.isNotEmpty() || preList.isNotEmpty() || urlList.isNotEmpty() || liveUrlTid.isNotBlank()
+                if (actuallyInspected && actualTid.isNotBlank()) {
+                    inspectedThreadIds.add(actualTid)
+                    inspectedThreadIds.add("web_$uname")
+                    approvalAnchorFoundByThreadId[actualTid] = approvalAnchorFound
+                    approvalAnchorFoundByThreadId["web_$uname"] = approvalAnchorFound
+                }
                 return actualTid
             }
 
@@ -1610,15 +1649,18 @@ class WebViewInstagramBridge private constructor(
                     .ifBlank { knownThreadIdsByUsername[uname].orEmpty() }
                     .takeUnless { it.startsWith("web_") }.orEmpty()
                 if (knownTid.isNotBlank()) {
+                    clearCapturedPayloads()
                     val threadLoaded = navigateAndWait(wv, "https://www.instagram.com/direct/t/$knownTid/", 16000L)
                     if (threadLoaded != null) {
                         readCurrentlyOpenThread(uname, knownTid)
                         inspectedCount++
                     }
                 } else {
+                    val fname = partnerFullNamesByUsername[uname]?.trim()?.lowercase().orEmpty()
                     // Click the conversation row directly inside inbox/requests if no <a href="/direct/t/..."> existed
                     var clickedRow = false
                     for (folderUrl in listOf("https://www.instagram.com/direct/inbox/", "https://www.instagram.com/direct/requests/")) {
+                        clearCapturedPayloads()
                         val loaded = navigateAndWait(wv, folderUrl, 16000L) ?: continue
                         if (loaded.contains("accounts/login", ignoreCase = true)) continue
                         kotlinx.coroutines.delay(1800L)
@@ -1628,10 +1670,11 @@ class WebViewInstagramBridge private constructor(
                             """
                             (function(){
                                 var uname = ${JSONObject.quote(uname)};
+                                var fname = ${JSONObject.quote(fname)};
                                 var rows = document.querySelectorAll('a[href*="/direct/t/"], [role="listitem"], [role="grid"] [role="button"], [role="list"] [role="button"]');
                                 for (var i = 0; i < rows.length; i++) {
                                     var t = (rows[i].innerText || '').toLowerCase();
-                                    if (t.indexOf(uname) >= 0) {
+                                    if (t.indexOf(uname) >= 0 || (fname && fname.length >= 2 && t.indexOf(fname) >= 0)) {
                                         rows[i].click();
                                         return 'clicked';
                                     }
@@ -1646,6 +1689,54 @@ class WebViewInstagramBridge private constructor(
                             break
                         }
                     }
+                    // Final fallback: open profile page and click Message / پیام so the DM thread opens directly
+                    if (!clickedRow) {
+                        clearCapturedPayloads()
+                        val profLoaded = navigateAndWait(wv, "https://www.instagram.com/$uname/", 18000L)
+                        if (profLoaded != null && !profLoaded.contains("accounts/login", ignoreCase = true)) {
+                            for (pStep in 0 until 4) {
+                                kotlinx.coroutines.delay(if (pStep == 0) 1500L else 700L)
+                                dismissBlockingDialogs(wv)
+                                val msgClick = evalJsString(
+                                    wv,
+                                    """
+                                    (function(){
+                                        var btns = document.querySelectorAll('header [role="button"], header button, main [role="button"], main button, [role="button"], button');
+                                        for (var i = 0; i < btns.length; i++) {
+                                            var t = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim();
+                                            if (/^(message|send message|پیام|ارسال پیام)$/i.test(t)) {
+                                                btns[i].click();
+                                                return 'clicked';
+                                            }
+                                        }
+                                        return 'no_btn';
+                                    })();
+                                    """.trimIndent(),
+                                    1800L,
+                                ).orEmpty()
+                                if (msgClick == "clicked") {
+                                    for (wStep in 0 until 8) {
+                                        kotlinx.coroutines.delay(700L)
+                                        val inThread = evalJsString(
+                                            wv,
+                                            """
+                                            (function(){
+                                                var href = window.location.href || '';
+                                                return /\/direct\/t\/\d+/.test(href) ? 'yes' : 'no';
+                                            })();
+                                            """.trimIndent(),
+                                            1000L,
+                                        ).orEmpty()
+                                        if (inThread == "yes") {
+                                            clickedRow = true
+                                            break
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
                     if (clickedRow) {
                         readCurrentlyOpenThread(uname, "")
                         inspectedCount++
@@ -1656,7 +1747,7 @@ class WebViewInstagramBridge private constructor(
             AppLogger.info(
                 "WebViewDM",
                 "اسکن وب دایرکت انجام شد",
-                "threads=$inspectedCount • previews=${latestByUsername.size} • pre=${preApprovalPostUrlsByThreadId.values.sumOf { it.size }} • post=${sharedPostUrlsByThreadId.values.sumOf { it.size }} • payloads=${allPayloads.size}",
+                "threads=$inspectedCount • inspected=${inspectedThreadIds.size} • pre=${preApprovalPostUrlsByThreadId.values.sumOf { it.size }} • post=${sharedPostUrlsByThreadId.values.sumOf { it.size }} • payloads=${allPayloads.size}",
             )
             WebViewDmScanResult(
                 capturedPayloads = allPayloads,
@@ -1666,6 +1757,8 @@ class WebViewInstagramBridge private constructor(
                 threadMessagesByThreadId = threadMessagesByThreadId,
                 sharedPostUrlsByThreadId = sharedPostUrlsByThreadId,
                 preApprovalPostUrlsByThreadId = preApprovalPostUrlsByThreadId,
+                inspectedThreadIds = inspectedThreadIds,
+                approvalAnchorFoundByThreadId = approvalAnchorFoundByThreadId,
             )
         }
     }

@@ -186,7 +186,85 @@ class DmBaselineTrackerTest {
                 fakePost("POST_NEW_1", "webdm_th_1_pos2_POST_NEW_1"),
             ),
             scanSucceededForThread = true,
+            approvalAnchorFound = true,
         )
         assertTrue(repeatScan.newPostsToEnqueue.isEmpty())
+    }
+
+    @Test
+    fun untimestampedAndPreServerApprovalRestItemsNeverQueue() {
+        val verifiedAt = 1_700_000_500_000L
+        val serverApprovalTs = 1_700_000_510_000L
+        val verified = DmBaselineTracker.captureBaseline(
+            partner = basePartner(),
+            currentThreadPosts = emptyList(),
+            scanSucceededForThread = true,
+            verifiedAtMillis = verifiedAt,
+            webScanAttemptedForThread = false,
+        )
+
+        val untimestamped = fakePost("UNTS_1", "rest_untrusted_0", timestampMicros = 0L)
+        val preServerConfirm = fakePost(
+            shortcode = "BEFORE_CONFIRM",
+            dmItemId = "rest_item_before",
+            timestampMicros = (serverApprovalTs - 500L) * 1000L,
+        )
+        val afterServerConfirm = fakePost(
+            shortcode = "AFTER_CONFIRM",
+            dmItemId = "rest_item_after",
+            timestampMicros = (serverApprovalTs + 2_000L) * 1000L,
+        )
+
+        val res = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = verified,
+            currentThreadPosts = listOf(untimestamped, preServerConfirm, afterServerConfirm),
+            scanSucceededForThread = true,
+            serverApprovalTsMillis = serverApprovalTs,
+        )
+        assertEquals(1, res.newPostsToEnqueue.size)
+        assertEquals("AFTER_CONFIRM", res.newPostsToEnqueue[0].parsedUrl.shortcode)
+    }
+
+    @Test
+    fun disjointDomWithoutApprovalAnchorNeverDumpsHistoricalPosts() {
+        val verified = DmBaselineTracker.captureBaseline(
+            partner = basePartner(),
+            currentThreadPosts = listOf(
+                fakePost("HIST_1", "webdm_th_1_pos0_HIST_1"),
+                fakePost("HIST_2", "webdm_th_1_pos1_HIST_2"),
+            ),
+            scanSucceededForThread = true,
+            verifiedAtMillis = 1_700_000_200_000L,
+            webScanAttemptedForThread = true,
+        )
+
+        // Window scrolled completely to an older/different unanchored window -> MUST NOT dump takeLast(3)
+        val disjointWithoutAnchor = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = verified,
+            currentThreadPosts = listOf(
+                fakePost("HIST_A", "webdm_th_1_pos0_HIST_A"),
+                fakePost("HIST_B", "webdm_th_1_pos1_HIST_B"),
+                fakePost("HIST_C", "webdm_th_1_pos2_HIST_C"),
+                fakePost("HIST_D", "webdm_th_1_pos3_HIST_D"),
+            ),
+            scanSucceededForThread = true,
+            approvalAnchorFound = false,
+        )
+        assertTrue(disjointWithoutAnchor.newPostsToEnqueue.isEmpty())
+
+        // Adding a post right after re-anchored tail queues ONLY the newly appended post
+        val appendedAfterReanchor = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = disjointWithoutAnchor.updatedPartner,
+            currentThreadPosts = listOf(
+                fakePost("HIST_B", "webdm_th_1_pos0_HIST_B"),
+                fakePost("HIST_C", "webdm_th_1_pos1_HIST_C"),
+                fakePost("HIST_D", "webdm_th_1_pos2_HIST_D"),
+                fakePost("BRAND_NEW", "webdm_th_1_pos3_BRAND_NEW"),
+            ),
+            scanSucceededForThread = true,
+            approvalAnchorFound = false,
+        )
+        assertEquals(1, appendedAfterReanchor.newPostsToEnqueue.size)
+        assertEquals("BRAND_NEW", appendedAfterReanchor.newPostsToEnqueue[0].parsedUrl.shortcode)
     }
 }

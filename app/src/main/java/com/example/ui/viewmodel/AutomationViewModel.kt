@@ -422,12 +422,16 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                                 matchedTid in preScan.threadUsernamesByThreadId ||
                                 existingPosts.isNotEmpty()
                             )
+                        val webInspected = matchedTid.isNotBlank() && (
+                            matchedTid in preScan.inspectedWebThreadIds ||
+                                "web_$partnerUsernameLower" in preScan.inspectedWebThreadIds
+                            )
                         basePartner = DmBaselineTracker.captureBaseline(
                             partner = basePartner,
                             currentThreadPosts = existingPosts,
                             scanSucceededForThread = scannedThread,
                             verifiedAtMillis = now,
-                            webScanAttemptedForThread = true,
+                            webScanAttemptedForThread = webInspected,
                         )
                     } else {
                         basePartner = basePartner.copy(
@@ -460,8 +464,10 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                         val sendRes = sendApprovalConfirmationDm(basePartner, account)
                         val updatedTid = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
                             ?: basePartner.threadId
+                        val finalizedVerifyTs = maxOf(basePartner.verifiedAtMillis, System.currentTimeMillis())
                         val updatedPartner = basePartner.copy(
                             threadId = updatedTid,
+                            verifiedAtMillis = finalizedVerifyTs,
                             welcomeDmSent = sendRes.sent,
                             dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
                         )
@@ -627,6 +633,7 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                     automationRepo.saveLatestDmMessage(inbox.latestOverallMessage)
                 }
 
+                val newlyVerifiedUserIds = mutableSetOf<String>()
                 val updatedPartners = partners.map { partner ->
                     var nextPartner = partner
                     val partnerUsernameLower = partner.username.lowercase()
@@ -665,19 +672,24 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                                 matchingThreadId in inbox.threadUsersByThreadId ||
                                 matchingThreadId in inbox.threadUsernamesByThreadId ||
                                 existingPosts.isNotEmpty()
+                            val webInspected = matchingThreadId in inbox.inspectedWebThreadIds ||
+                                "web_$partnerUsernameLower" in inbox.inspectedWebThreadIds
                             nextPartner = DmBaselineTracker.captureBaseline(
                                 partner = nextPartner,
                                 currentThreadPosts = existingPosts,
                                 scanSucceededForThread = threadScanned,
                                 verifiedAtMillis = System.currentTimeMillis(),
-                                webScanAttemptedForThread = matchingThreadId in inbox.threadMessagesByThreadId,
+                                webScanAttemptedForThread = webInspected,
                             )
+                            newlyVerifiedUserIds.add(nextPartner.userId)
                             verifiedNow++
                             if (!nextPartner.welcomeDmSent) {
                                 val approvalRes = sendApprovalConfirmationDm(nextPartner, account)
                                 val cleanTid = approvalRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                                val finalizedVerifyTs = maxOf(nextPartner.verifiedAtMillis, System.currentTimeMillis())
                                 nextPartner = nextPartner.copy(
                                     threadId = cleanTid ?: nextPartner.threadId,
+                                    verifiedAtMillis = finalizedVerifyTs,
                                     welcomeDmSent = approvalRes.sent,
                                     dmDeliveryError = if (approvalRes.sent) "" else approvalRes.noteFa,
                                 )
@@ -696,18 +708,24 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
                 }
 
                 val extractionType = _dmUiState.value.selectedExtractionType
-                updatedPartners.filter { it.isVerified }.forEach { partner ->
+                updatedPartners.filter { it.isVerified && it.userId !in newlyVerifiedUserIds }.forEach { partner ->
                     val partnerPosts = inbox.sharedPosts.filter { belongsToPartner(it, partner) }
+                    val partnerUnameLower = partner.username.lowercase()
                     val threadScanned = partner.threadId.isNotBlank() && (
                         partner.threadId in inbox.threadMessagesByThreadId ||
                             partner.threadId in inbox.threadUsersByThreadId ||
                             partner.threadId in inbox.threadUsernamesByThreadId ||
                             partnerPosts.isNotEmpty()
                         )
+                    val hasApprovalAnchor = (partner.threadId.isNotBlank() && inbox.approvalAnchorFoundByThreadId[partner.threadId] == true) ||
+                        inbox.approvalAnchorFoundByThreadId["web_$partnerUnameLower"] == true
+                    val approvalServerTs = inbox.threadApprovalServerTsMillis[partner.threadId] ?: 0L
                     val delta = DmBaselineTracker.extractNewPostsForVerifiedPartner(
                         partner = partner,
                         currentThreadPosts = partnerPosts,
                         scanSucceededForThread = threadScanned,
+                        approvalAnchorFound = hasApprovalAnchor,
+                        serverApprovalTsMillis = approvalServerTs,
                     )
                     if (delta.updatedPartner != partner) {
                         automationRepo.upsertDmPartner(delta.updatedPartner)

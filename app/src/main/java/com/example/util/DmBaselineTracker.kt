@@ -20,9 +20,9 @@ data class DmDeltaResult(
 
 object DmBaselineTracker {
 
-    private const val MAX_REST_IDS = 120
-    private const val MAX_DOM_TAIL = 30
-    private const val VERIFY_TIME_GRACE_MILLIS = 15_000L
+    private const val MAX_REST_IDS = 150
+    private const val MAX_DOM_TAIL = 60
+    private const val VERIFY_TIME_GRACE_MILLIS = 2_000L
 
     fun isPreApprovalTaggedItem(dmItemId: String): Boolean {
         return dmItemId.startsWith("webdm_pre_")
@@ -119,12 +119,18 @@ object DmBaselineTracker {
         partner: PairedDmPartner,
         currentThreadPosts: List<DmSharedPostMessage>,
         scanSucceededForThread: Boolean,
+        approvalAnchorFound: Boolean = false,
+        serverApprovalTsMillis: Long = 0L,
     ): DmDeltaResult {
         if (!partner.isVerified) {
             return DmDeltaResult(partner, emptyList())
         }
 
         val effectiveVerifiedAt = partner.verifiedAtMillis
+        val effectiveApprovalCutoff = maxOf(
+            if (effectiveVerifiedAt > 0L) effectiveVerifiedAt - VERIFY_TIME_GRACE_MILLIS else 0L,
+            serverApprovalTsMillis,
+        )
         val state = parse(partner.baselinePostKeys)
         val nextRest = LinkedHashSet<String>(state.seenRestIds)
         var nextSeq = state.sequence
@@ -148,7 +154,7 @@ object DmBaselineTracker {
             }
         }
 
-        // 1. REST messages carry genuine server item_id and timestampMicros
+        // 1. REST / GraphQL messages with genuine server item_id and timestampMicros
         for (msg in restMsgs.sortedBy { it.timestampMicros }) {
             val isAlreadySeen = msg.dmItemId in nextRest
             nextRest.add(msg.dmItemId)
@@ -159,11 +165,12 @@ object DmBaselineTracker {
             } else {
                 msg.timestampMicros
             }
-            if (effectiveVerifiedAt > 0L && msgTsMillis > 0L && msgTsMillis < effectiveVerifiedAt - VERIFY_TIME_GRACE_MILLIS) {
-                // Historical pre-approval DM post: absorb into seen IDs without enqueuing
-                continue
-            }
-            if (!nextInit && effectiveVerifiedAt == 0L) {
+            if (effectiveApprovalCutoff > 0L) {
+                // Untimestamped or pre-approval items must NEVER be enqueued after verification
+                if (msgTsMillis <= 0L || msgTsMillis < effectiveApprovalCutoff) {
+                    continue
+                }
+            } else if (!nextInit) {
                 continue
             }
             toEnqueue.add(msg)
@@ -172,29 +179,35 @@ object DmBaselineTracker {
             nextInit = true
         }
 
-        // 2. WebView DOM / GraphQL messages
-        // Pre-approval items detected chronologically before the approval/code bubble are ALWAYS absorbed as baseline.
+        // 2. WebView DOM messages
+        // Pre-approval items detected chronologically before the approval bubble are ALWAYS absorbed as baseline.
         if (webDomPreMsgs.isNotEmpty() || webDomPostMsgs.isNotEmpty()) {
             val allDomCodes = (webDomPreMsgs + webDomPostMsgs).map { it.parsedUrl.shortcode }
-            val hasExplicitApprovalSplit = webDomPreMsgs.isNotEmpty()
-            if (!nextWebInit && !hasExplicitApprovalSplit) {
-                // First time WebView ever sees this thread's DOM without an explicit pre/post split anchor:
+            val hasTrustedApprovalSplit = approvalAnchorFound || webDomPreMsgs.isNotEmpty()
+            if (!nextWebInit && !hasTrustedApprovalSplit) {
+                // First time WebView sees this thread's DOM without an explicit confirmation bubble split:
                 // snapshot all currently visible history as baseline so old posts are NEVER dumped.
                 nextWebInit = true
                 nextTail = allDomCodes.takeLast(MAX_DOM_TAIL)
             } else {
-                val eligibleTail = if (hasExplicitApprovalSplit && nextTail.isEmpty()) {
+                val eligibleTail = if (hasTrustedApprovalSplit && nextTail.isEmpty()) {
                     webDomPreMsgs.map { it.parsedUrl.shortcode }.takeLast(MAX_DOM_TAIL)
                 } else {
                     nextTail
                 }
-                val sourceForDiff = if (hasExplicitApprovalSplit) {
+                val sourceForDiff = if (webDomPreMsgs.isNotEmpty()) {
                     webDomPreMsgs + webDomPostMsgs
                 } else {
                     webDomPostMsgs
                 }
-                val newItems = diffStreamAfterTail(eligibleTail, sourceForDiff) { it.parsedUrl.shortcode }
-                    .filter { !isPreApprovalTaggedItem(it.dmItemId) }
+                val newItems = diffStreamAfterTail(
+                    previousTail = eligibleTail,
+                    currentStream = sourceForDiff,
+                    allowDisjointEnqueue = approvalAnchorFound,
+                    disjointFallbackStream = webDomPostMsgs,
+                    codeSelector = { it.parsedUrl.shortcode },
+                ).filter { !isPreApprovalTaggedItem(it.dmItemId) }
+
                 newItems.forEach { msg ->
                     nextSeq += 1L
                     val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
@@ -213,7 +226,12 @@ object DmBaselineTracker {
                 nextWebInit = true
                 nextTail = currentCodes.takeLast(MAX_DOM_TAIL)
             } else {
-                val newItems = diffStreamAfterTail(nextTail, webGqlMsgs) { it.parsedUrl.shortcode }
+                val newItems = diffStreamAfterTail(
+                    previousTail = nextTail,
+                    currentStream = webGqlMsgs,
+                    allowDisjointEnqueue = false,
+                    codeSelector = { it.parsedUrl.shortcode },
+                )
                 newItems.forEach { msg ->
                     nextSeq += 1L
                     val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
@@ -250,12 +268,15 @@ object DmBaselineTracker {
 
     /**
      * Finds the longest suffix of [previousTail] that matches a contiguous prefix of [currentStream],
-     * or if the sliding window moved slightly, aligns on the last known occurrence.
-     * Returns only elements strictly AFTER the aligned baseline.
+     * or aligns on the last known occurrence. Returns only elements strictly AFTER the aligned baseline.
+     * When [previousTail] is completely disjoint from [currentStream], historical posts are NEVER dumped
+     * unless [allowDisjointEnqueue] proves [disjointFallbackStream] lies strictly below the approval bubble.
      */
     internal fun <T> diffStreamAfterTail(
         previousTail: List<String>,
         currentStream: List<T>,
+        allowDisjointEnqueue: Boolean = false,
+        disjointFallbackStream: List<T> = currentStream,
         codeSelector: (T) -> String,
     ): List<T> {
         if (currentStream.isEmpty()) return emptyList()
@@ -289,14 +310,20 @@ object DmBaselineTracker {
             }
         }
 
-        // Case 3: Last known item alignment
-        val lastKnown = previousTail.last()
-        val lastIdx = currentCodes.lastIndexOf(lastKnown)
-        return if (lastIdx >= 0) {
-            currentStream.drop(lastIdx + 1)
+        // Case 3: Last known item alignment (try newest -> older items in previousTail)
+        for (tailIdx in previousTail.indices.reversed()) {
+            val knownCode = previousTail[tailIdx]
+            val idx = currentCodes.lastIndexOf(knownCode)
+            if (idx >= 0) {
+                return currentStream.drop(idx + 1)
+            }
+        }
+
+        // Disjoint window: re-anchor silently unless we have an explicit post-approval anchor split
+        return if (allowDisjointEnqueue) {
+            disjointFallbackStream
         } else {
-            // Disjoint unaligned window (never blindly re-dump lots of unverified history)
-            currentStream.takeLast(minOf(currentStream.size, 3))
+            emptyList()
         }
     }
 }
