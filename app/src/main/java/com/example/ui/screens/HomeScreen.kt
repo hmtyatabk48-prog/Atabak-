@@ -27,13 +27,16 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.DownloadForOffline
+import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PersonSearch
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.RssFeed
 import androidx.compose.material.icons.rounded.TableChart
@@ -66,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.domain.model.ExtractionBatch
 import com.example.domain.model.InstagramAccount
+import com.example.domain.model.ServerConnectionConfig
+import com.example.domain.model.ServerModeChoice
+import com.example.domain.model.ServerStatusSnapshot
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
@@ -80,13 +86,17 @@ fun HomeScreen(
     accountCount: Int,
     recentBatches: List<ExtractionBatch>,
     logErrorCount: Int = 0,
+    serverConfig: ServerConnectionConfig? = null,
+    serverStatus: ServerStatusSnapshot = ServerStatusSnapshot(),
     onOpenExtract: () -> Unit,
     onOpenSearch: () -> Unit,
+    onOpenBulkCommentSearch: () -> Unit = {},
     onOpenProfileLookup: () -> Unit,
     onOpenInfoGather: () -> Unit,
     onOpenDmQueue: () -> Unit,
     onOpenHashtagMonitor: () -> Unit,
     onOpenExtractedPosts: () -> Unit = {},
+    onOpenServerMode: () -> Unit = {},
     onOpenAccounts: () -> Unit,
     onOpenLogs: () -> Unit = {},
     onOpenBatch: (String) -> Unit,
@@ -123,6 +133,86 @@ fun HomeScreen(
                         onOpenLogs = onOpenLogs,
                         onDisconnectClick = { showLogoutConfirm = true },
                     )
+                }
+
+                // Server / Direct Network Mode Status Banner
+                item(key = "server_mode_banner") {
+                    val isPersonal = serverConfig?.modeChoice == ServerModeChoice.PERSONAL_SERVER
+                    val bannerColor = when {
+                        isPersonal && serverStatus.isTunnelActive -> EmeraldConnected
+                        isPersonal -> AmberAccent
+                        else -> IndigoSecondary
+                    }
+                    val titleText = when {
+                        isPersonal && serverStatus.isTunnelActive ->
+                            "سرور شخصی متصل • ${serverStatus.remoteIpCountry.ifBlank { serverConfig?.sshHost.orEmpty() }}"
+                        isPersonal && serverStatus.isConnecting ->
+                            "در حال برقراری تونل سرور شخصی…"
+                        isPersonal ->
+                            "نسخه با سرور شخصی (${serverConfig?.sshHost.orEmpty()})"
+                        else ->
+                            "نسخه بدون سرور شخصی (اتصال مستقیم گوشی)"
+                    }
+                    val subtitleText = when {
+                        isPersonal && serverStatus.isTunnelActive ->
+                            "ترافیک OkHttp و WebView از سرور شخصی عبور می‌کند (بدون نیاز به فیلترشکن)"
+                        isPersonal && !serverStatus.lastError.isNullOrBlank() ->
+                            serverStatus.lastError.orEmpty()
+                        isPersonal ->
+                            "برای بررسی وضعیت یا اتصال مجدد کلیک کنید"
+                        else ->
+                            "درخواست‌ها مستقیم از اینترنت گوشی ارسال می‌شوند • قابل تغییر در هر زمان"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = bannerColor.copy(alpha = 0.11f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .clickable(onClick = onOpenServerMode)
+                            .testTag("home_server_mode_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(bannerColor.copy(alpha = 0.18f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = if (isPersonal) Icons.Rounded.Dns else Icons.Rounded.PhoneAndroid,
+                                    contentDescription = "حالت اتصال سرور",
+                                    tint = bannerColor,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = titleText,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = bannerColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = subtitleText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(onClick = onOpenServerMode) {
+                                Text("تغییر")
+                            }
+                        }
+                    }
                 }
 
                 // Section Label
@@ -214,6 +304,14 @@ fun HomeScreen(
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        SecondaryToolCard(
+                            title = "جستجوی کامنت کاربر در چند پست",
+                            subtitle = "لیست لینک پست‌ها + آیدی کاربر هدف را بدهید تا تک‌تک کامنت‌ها و پاسخ‌هایش پیدا شود",
+                            icon = Icons.Rounded.FactCheck,
+                            accent = IndigoSecondary,
+                            onClick = onOpenBulkCommentSearch,
+                            modifier = Modifier.testTag("home_bulk_comment_search_card"),
                         )
                         SecondaryToolCard(
                             title = "کسب اطلاعات",

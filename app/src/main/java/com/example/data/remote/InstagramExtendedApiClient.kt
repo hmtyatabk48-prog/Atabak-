@@ -4,12 +4,19 @@ import com.example.domain.model.ActivityGatherItem
 import com.example.domain.model.ActivityGatherKind
 import com.example.domain.model.ActivityGatherReport
 import com.example.domain.model.BioLinkItem
+import com.example.domain.model.BulkPostCommentMatch
+import com.example.domain.model.BulkPostScanItemResult
+import com.example.domain.model.BulkPostScanStatus
+import com.example.domain.model.ExtractedItemKind
+import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.HashtagPost
 import com.example.domain.model.InstagramAccount
 import com.example.domain.model.InstagramProfileInfo
 import com.example.domain.model.PairedDmPartner
 import com.example.domain.model.ParsedInstagramUrl
 import com.example.util.AppLogger
+import com.example.util.DmAutomationSync
+import com.example.util.DmBaselineTracker
 import com.example.util.InstagramProfileTextParser
 import com.example.util.InstagramUrlParser
 import com.example.util.PersianDateFormatter
@@ -18,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -162,7 +170,9 @@ class InstagramExtendedApiClient(
     suspend fun fetchUserProfile(
         rawInput: String,
         account: InstagramAccount,
+        knownUsernameHint: String = "",
     ): InstagramProfileInfo = withContext(Dispatchers.IO) {
+        coreClient.ensureNetworkTunnelReady()
         val target = InstagramUrlParser.parseProfileInput(rawInput)
             ?: throw InstagramApiException("فرمت نام کاربری، لینک پروفایل یا آیدی عددی معتبر نیست.")
 
@@ -255,7 +265,9 @@ class InstagramExtendedApiClient(
             var gotAny = false
             val infoUrls = listOf(
                 "https://www.instagram.com/api/v1/users/$uid/info/",
+                "https://www.instagram.com/api/v1/users/$uid/usernameinfo/",
                 "https://i.instagram.com/api/v1/users/$uid/info/",
+                "https://i.instagram.com/api/v1/users/$uid/usernameinfo/",
                 "https://www.instagram.com/api/v1/users/$uid/full_detail_info/",
                 "https://i.instagram.com/api/v1/users/$uid/full_detail_info/",
             )
@@ -271,7 +283,59 @@ class InstagramExtendedApiClient(
                 }
             }
 
-            // Fallback 1: GraphQL user reel query (works reliably on web cookies to resolve username + avatar from numeric ID)
+            // Fallback 0: Direct WebView fetch for /users/{uid}/info/ and /feed/reels_media/
+            if (username.isBlank() && coreClient.webViewBridge != null) {
+                val bridge = coreClient.webViewBridge
+                val wvPaths = listOf(
+                    "https://www.instagram.com/api/v1/users/$uid/info/",
+                    "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$uid",
+                )
+                for (wUrl in wvPaths) {
+                    val wRes = runCatching {
+                        bridge.fetch(
+                            url = wUrl,
+                            method = "GET",
+                            cookieHeader = account.sessionCookie,
+                            csrfToken = account.csrfToken,
+                            wwwClaim = coreClient.effectiveClaim(account.sessionCookie, account.wwwClaim),
+                            userAgent = account.userAgent.ifBlank { InstagramApiClient.WEB_DESKTOP_USER_AGENT },
+                        )
+                    }.getOrNull()
+                    if (wRes != null && wRes.status in 200..299 && wRes.body.startsWith("{")) {
+                        val j = runCatching { JSONObject(wRes.body) }.getOrNull()
+                        val uObj = j?.optJSONObject("user")
+                            ?: j?.optJSONObject("reels")?.optJSONObject(uid)?.optJSONObject("user")
+                            ?: j?.optJSONArray("reels_media")?.optJSONObject(0)?.optJSONObject("user")
+                        if (uObj != null) {
+                            absorbWebUser(uObj)
+                            if (username.isNotBlank()) gotAny = true
+                        }
+                    }
+                    if (username.isNotBlank()) break
+                }
+            }
+
+            // Fallback 1: Reels media user info (reliably exposes username + avatar from numeric user ID)
+            if (username.isBlank()) {
+                val reelsMediaUrls = listOf(
+                    "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$uid",
+                    "https://i.instagram.com/api/v1/feed/reels_media/?reel_ids=$uid",
+                )
+                for (rUrl in reelsMediaUrls) {
+                    val rResp = tryGetJson(rUrl, account, "Profile", attemptErrors) ?: continue
+                    val uObj = rResp.optJSONObject("reels")?.optJSONObject(uid)?.optJSONObject("user")
+                        ?: rResp.optJSONArray("reels_media")?.optJSONObject(0)?.optJSONObject("user")
+                    if (uObj != null) {
+                        absorbWebUser(uObj)
+                        if (username.isNotBlank()) {
+                            gotAny = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            // Fallback 2: GraphQL user reel query (works reliably on web cookies to resolve username + avatar from numeric ID)
             if (username.isBlank() || !hasRichStats()) {
                 val reelVars = URLEncoder.encode(
                     JSONObject().apply {
@@ -296,7 +360,7 @@ class InstagramExtendedApiClient(
                 }
             }
 
-            // Fallback 2: User feed by numeric ID (/api/v1/feed/user/{uid}/)
+            // Fallback 3: User feed by numeric ID (/api/v1/feed/user/{uid}/)
             if (username.isBlank() || !hasRichStats()) {
                 val feedUrls = listOf(
                     "https://www.instagram.com/api/v1/feed/user/$uid/?count=12",
@@ -317,7 +381,29 @@ class InstagramExtendedApiClient(
                 }
             }
 
-            // Fallback 3: Legacy GraphQL user timeline query (resolves owner username from numeric ID)
+            // Fallback 4: Direct participants lookup (exposes username + avatar for numeric ID even on private accounts!)
+            if (username.isBlank()) {
+                val directLookupUrls = listOf(
+                    "https://www.instagram.com/api/v1/direct_v2/threads/get_by_participants/?recipient_users=" + URLEncoder.encode("[$uid]", "UTF-8"),
+                    "https://i.instagram.com/api/v1/direct_v2/threads/get_by_participants/?recipient_users=" + URLEncoder.encode("[$uid]", "UTF-8"),
+                )
+                for (dUrl in directLookupUrls) {
+                    val dResp = tryGetJson(dUrl, account, "Profile", attemptErrors) ?: continue
+                    val uArr = dResp.optJSONObject("thread")?.optJSONArray("users") ?: JSONArray()
+                    for (i in 0 until uArr.length()) {
+                        val candidate = uArr.optJSONObject(i) ?: continue
+                        val cPk = optCleanString(candidate, "pk").ifBlank { optCleanString(candidate, "id") }
+                        if (cPk == uid) {
+                            absorbWebUser(candidate)
+                            gotAny = true
+                            break
+                        }
+                    }
+                    if (username.isNotBlank()) break
+                }
+            }
+
+            // Fallback 5: Legacy GraphQL user timeline query (resolves owner username from numeric ID)
             if (username.isBlank()) {
                 val tlVars = URLEncoder.encode(
                     JSONObject().apply {
@@ -337,13 +423,31 @@ class InstagramExtendedApiClient(
                 }
             }
 
-            // Fallback 4: Friendships show endpoint sometimes returns screen/username or target profile hint
+            // Fallback 6: Ranked recipients / Friendships show / users/search
             if (username.isBlank()) {
-                val relUrl = "https://www.instagram.com/api/v1/friendships/show/$uid/"
-                val relResp = tryGetJson(relUrl, account, "Profile", attemptErrors)
-                relResp?.optJSONObject("user")?.let {
-                    absorbWebUser(it)
-                    if (username.isNotBlank()) gotAny = true
+                val relUrls = listOf(
+                    "https://www.instagram.com/api/v1/friendships/show/$uid/",
+                    "https://www.instagram.com/api/v1/direct_v2/ranked_recipients/?mode=raven&query=$uid",
+                    "https://www.instagram.com/api/v1/users/search/?q=$uid",
+                )
+                for (relUrl in relUrls) {
+                    val relResp = tryGetJson(relUrl, account, "Profile", attemptErrors) ?: continue
+                    relResp.optJSONObject("user")?.let {
+                        absorbWebUser(it)
+                        if (username.isNotBlank()) gotAny = true
+                    }
+                    val rankedArr = relResp.optJSONArray("ranked_recipients") ?: relResp.optJSONArray("users") ?: JSONArray()
+                    for (i in 0 until rankedArr.length()) {
+                        val item = rankedArr.optJSONObject(i) ?: continue
+                        val candidate = item.optJSONObject("user") ?: item
+                        val cPk = optCleanString(candidate, "pk").ifBlank { optCleanString(candidate, "id") }
+                        if (cPk == uid) {
+                            absorbWebUser(candidate)
+                            gotAny = true
+                            break
+                        }
+                    }
+                    if (username.isNotBlank()) break
                 }
             }
 
@@ -480,7 +584,11 @@ class InstagramExtendedApiClient(
         when (target) {
             is ProfileLookupTarget.ByUserId -> {
                 userId = target.userId
-                val fetchedFromId = enrichFromUserId(userId)
+                var fetchedFromId = enrichFromUserId(userId)
+                if (username.isBlank() && knownUsernameHint.isNotBlank()) {
+                    username = knownUsernameHint.removePrefix("@").trim()
+                    fetchedFromId = true
+                }
                 if (username.isNotBlank() && !hasRichStats()) {
                     enrichFromWebProfile(username)
                 }
@@ -818,8 +926,10 @@ class InstagramExtendedApiClient(
         existingThreadHint: String = "",
         repliedToItemId: String = "",
         maxAttempts: Int = 3,
-    ): DmSendResult = withContext(Dispatchers.IO) {
-        AppLogger.info("DM", "تلاش برای ارسال پیام به دایرکت کاربر", "targetUserId=$targetUserId | @$targetUsername | replyTo=${repliedToItemId.take(20)}")
+    ): DmSendResult = DmAutomationSync.sendDmMutex.withLock {
+        withContext(Dispatchers.IO) {
+            coreClient.ensureNetworkTunnelReady()
+            AppLogger.info("DM", "تلاش برای ارسال پیام به دایرکت کاربر", "targetUserId=$targetUserId | @$targetUsername | replyTo=${repliedToItemId.take(20)}")
 
         var existingThreadId = existingThreadHint.trim().takeUnless { it.startsWith("web_") }.orEmpty()
         if (existingThreadId.isBlank() && targetUserId.isNotBlank() && !isMobileDmHostBlocked("https://i.instagram.com/api/v1/direct_v2/")) {
@@ -957,12 +1067,15 @@ class InstagramExtendedApiClient(
                 "ارسال خودکار دایرکت محدود شد (کد $lastCode). می‌توانید دکمه ارسال مجدد را بزنید یا کد را دستی بفرستید."
             },
         )
+        }
     }
 
     suspend fun scanDmInbox(
         account: InstagramAccount,
         knownPartners: List<PairedDmPartner> = emptyList(),
+        forceWebScan: Boolean = false,
     ): DmInboxScanResult = withContext(Dispatchers.IO) {
+        coreClient.ensureNetworkTunnelReady()
         AppLogger.info("DM", "اسکن صندوق دایرکت و درخواست‌های پیام @${account.username}")
         val primaryUrls = listOf(
             "https://i.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=15&persistentBadging=true&limit=20&is_prefetching=false",
@@ -1062,7 +1175,8 @@ class InstagramExtendedApiClient(
 
             val itemsArr = thread.optJSONArray("items") ?: JSONArray()
             val texts = textMap.getOrPut(threadId) { mutableListOf() }
-            for (j in 0 until itemsArr.length()) {
+            // Iterate oldest -> newest so chronological baseline ordering stays consistent
+            for (j in itemsArr.length() - 1 downTo 0) {
                 val item = itemsArr.optJSONObject(j) ?: continue
                 val itemId = optCleanString(item, "item_id").ifBlank { continue }
                 val senderId = optCleanString(item, "user_id")
@@ -1245,8 +1359,15 @@ class InstagramExtendedApiClient(
             p.threadId.startsWith("web_") || !hasPostForPartner
         }
 
-        // WebView Direct UI fallback/enrichment when REST returned empty, failed, or missed LightSpeed/E2EE threads
-        val shouldRunWebUiFallback = (primaryJson == null && pendingJson == null) ||
+        val needsWebBaseline = knownPartners.any { p ->
+            val st = DmBaselineTracker.parse(p.baselinePostKeys)
+            !st.webInitialized
+        }
+
+        // WebView Direct UI fallback/enrichment when REST returned empty, failed, missed LightSpeed/E2EE threads, or needs baseline snapshot
+        val shouldRunWebUiFallback = forceWebScan ||
+            needsWebBaseline ||
+            (primaryJson == null && pendingJson == null) ||
             allThreads.isEmpty() ||
             (knownPartners.isNotEmpty() && sharedPosts.isEmpty()) ||
             missingPartnerThreadOrPreview ||
@@ -1312,6 +1433,29 @@ class InstagramExtendedApiClient(
                     msgs.lastOrNull()?.takeIf { it.isNotBlank() }?.let { last ->
                         if (!threadLatestMap.containsKey(tid)) {
                             threadLatestMap[tid] = last.take(140) to nowMs
+                        }
+                    }
+                }
+                webScan.preApprovalPostUrlsByThreadId.forEach { (tid, urls) ->
+                    val inferredUname = if (tid.startsWith("web_")) tid.removePrefix("web_").lowercase() else ""
+                    val partner = knownPartners.firstOrNull {
+                        it.threadId == tid ||
+                            webScan.threadIdByUsername[it.username.lowercase()] == tid ||
+                            (inferredUname.isNotBlank() && it.username.equals(inferredUname, ignoreCase = true))
+                    }
+                    urls.forEachIndexed { posIdx, rawUrl ->
+                        InstagramUrlParser.parsePostOrCommentUrl(rawUrl)?.let { parsed ->
+                            sharedPosts.add(
+                                DmSharedPostMessage(
+                                    dmItemId = "webdm_pre_${tid}_pos${posIdx}_${parsed.shortcode}",
+                                    threadId = tid,
+                                    senderUserId = partner?.userId.orEmpty(),
+                                    senderUsername = partner?.username.orEmpty(),
+                                    parsedUrl = parsed,
+                                    textSnippet = rawUrl,
+                                    timestampMicros = 1L,
+                                ),
+                            )
                         }
                     }
                 }
@@ -1799,9 +1943,12 @@ class InstagramExtendedApiClient(
         extraScopesInput: String,
         savedPostsToInclude: List<Pair<String, String>>,
         account: InstagramAccount,
+        knownUsernameHint: String = "",
+        hasLocalDbRecords: Boolean = false,
         onProgress: (ActivityGatherProgress) -> Unit,
         onItemsUpdated: (List<ActivityGatherItem>) -> Unit,
     ): ActivityGatherReport = withContext(Dispatchers.IO) {
+        coreClient.ensureNetworkTunnelReady()
         AppLogger.info("InfoGather", "شروع کسب اطلاعات برای کاربر", targetInput.trim())
         onProgress(
             ActivityGatherProgress(
@@ -1813,9 +1960,47 @@ class InstagramExtendedApiClient(
                 foundComments = 0,
             ),
         )
-        val targetProfile = fetchUserProfile(targetInput, account)
+        val parsedLookup = InstagramUrlParser.parseProfileInput(targetInput)
+        val targetProfile = try {
+            fetchUserProfile(targetInput, account, knownUsernameHint)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: InstagramSessionExpiredException) {
+            throw e
+        } catch (e: Exception) {
+            if (parsedLookup is ProfileLookupTarget.ByUserId &&
+                (hasLocalDbRecords || extraScopesInput.isNotBlank() || savedPostsToInclude.isNotEmpty())
+            ) {
+                AppLogger.warn(
+                    "InfoGather",
+                    "ادامه کسب اطلاعات با آیدی عددی ${parsedLookup.userId} بدون پروفایل آنلاین کامل",
+                    e.message.orEmpty(),
+                )
+                InstagramProfileInfo(
+                    userId = parsedLookup.userId,
+                    username = knownUsernameHint.ifBlank { "user_${parsedLookup.userId}" },
+                    fullName = "",
+                    biography = "",
+                    externalUrl = "",
+                    bioLinks = emptyList(),
+                    publicPhone = "",
+                    publicEmail = "",
+                    categoryName = "",
+                    followerCount = 0,
+                    followingCount = 0,
+                    postCount = 0,
+                    isPrivate = true,
+                    isVerified = false,
+                    isBusiness = false,
+                    profilePicUrlHd = "",
+                    dateJoinedLabel = "توسط اینستاگرام منتشر نشده",
+                )
+            } else {
+                throw e
+            }
+        }
         val targetId = targetProfile.userId
-        val targetUsername = targetProfile.username
+        val targetUsername = targetProfile.username.takeUnless { it.startsWith("user_") && it.removePrefix("user_") == targetId }.orEmpty()
         val isOwnAccount = targetId.isNotBlank() && targetId == account.userId
 
         val items = ArrayList<ActivityGatherItem>()
@@ -2205,11 +2390,346 @@ class InstagramExtendedApiClient(
         )
     }
 
+    /**
+     * Bulk Post Links × Target User Comment Finder (#7):
+     * Resolves target user (by username / profile URL / numeric ID) and scans each provided post's
+     * live comments, child replies, local DB cache, and optionally post likes for activity by target.
+     */
+    suspend fun searchTargetUserInBulkPosts(
+        postUrls: List<ParsedInstagramUrl>,
+        targetInput: String,
+        knownUsernameHint: String = "",
+        includePostLikes: Boolean = false,
+        savedRecordsByShortcode: Map<String, List<ExtractedRecord>> = emptyMap(),
+        account: InstagramAccount,
+        onItemUpdated: (BulkPostScanItemResult) -> Unit,
+    ): Pair<InstagramProfileInfo, List<BulkPostScanItemResult>> = withContext(Dispatchers.IO) {
+        coreClient.ensureNetworkTunnelReady()
+        val parsedTarget = InstagramUrlParser.parseProfileInput(targetInput)
+            ?: throw InstagramApiException("شناسه، نام کاربری یا لینک پروفایل کاربر هدف معتبر نیست.")
+
+        val resolvedProfile = runCatching {
+            fetchUserProfile(targetInput, account, knownUsernameHint)
+        }.getOrElse { err ->
+            if (err is InstagramSessionExpiredException) throw err
+            when (parsedTarget) {
+                is ProfileLookupTarget.ByUserId -> InstagramProfileInfo(
+                    userId = parsedTarget.userId,
+                    username = knownUsernameHint.ifBlank { "user_${parsedTarget.userId}" },
+                    fullName = "",
+                    biography = "",
+                    externalUrl = "",
+                    bioLinks = emptyList(),
+                    publicPhone = "",
+                    publicEmail = "",
+                    categoryName = "",
+                    followerCount = 0,
+                    followingCount = 0,
+                    postCount = 0,
+                    isPrivate = false,
+                    isVerified = false,
+                    isBusiness = false,
+                    profilePicUrlHd = "",
+                    dateJoinedLabel = "",
+                )
+                is ProfileLookupTarget.ByUsername -> InstagramProfileInfo(
+                    userId = "",
+                    username = parsedTarget.username,
+                    fullName = "",
+                    biography = "",
+                    externalUrl = "",
+                    bioLinks = emptyList(),
+                    publicPhone = "",
+                    publicEmail = "",
+                    categoryName = "",
+                    followerCount = 0,
+                    followingCount = 0,
+                    postCount = 0,
+                    isPrivate = false,
+                    isVerified = false,
+                    isBusiness = false,
+                    profilePicUrlHd = "",
+                    dateJoinedLabel = "",
+                )
+            }
+        }
+
+        val targetUid = resolvedProfile.userId.trim()
+        val targetUname = resolvedProfile.username
+            .takeUnless { targetUid.isNotBlank() && it == "user_$targetUid" }
+            .orEmpty()
+            .trim()
+            .lowercase()
+
+        fun matchesTarget(uid: String, uname: String): Boolean {
+            val uidMatch = targetUid.isNotBlank() && uid.trim() == targetUid
+            val unameMatch = targetUname.isNotBlank() && uname.trim().equals(targetUname, ignoreCase = true)
+            return uidMatch || unameMatch
+        }
+
+        AppLogger.info(
+            "BulkSearch",
+            "شروع جستجوی کامنت کاربر در ${postUrls.size} لینک پست",
+            "target=@${targetUname.ifBlank { targetUid }}",
+        )
+
+        val finalResults = mutableListOf<BulkPostScanItemResult>()
+        postUrls.forEachIndexed { idx, parsed ->
+            currentCoroutineContext().ensureActive()
+            val baseItem = BulkPostScanItemResult(
+                postUrl = parsed.canonicalPostUrl,
+                shortcode = parsed.shortcode,
+                postType = parsed.postType,
+                status = BulkPostScanStatus.SCANNING,
+            )
+            onItemUpdated(baseItem)
+
+            try {
+                val meta = runCatching { coreClient.fetchPostMetadata(parsed, account) }.getOrNull()
+                val mediaId = meta?.mediaId?.ifBlank { parsed.mediaId } ?: parsed.mediaId
+                val postOwner = meta?.ownerUsername.orEmpty()
+
+                val matchesByKey = LinkedHashMap<String, BulkPostCommentMatch>()
+                fun addMatch(match: BulkPostCommentMatch) {
+                    matchesByKey.putIfAbsent(match.uniqueKey, match)
+                }
+
+                // 1. Check cached DB records for this post shortcode first
+                savedRecordsByShortcode[parsed.shortcode].orEmpty().forEach { rec ->
+                    if (matchesTarget(rec.userId, rec.username)) {
+                        when (rec.kind) {
+                            ExtractedItemKind.COMMENT, ExtractedItemKind.REPLY -> addMatch(
+                                BulkPostCommentMatch(
+                                    uniqueKey = "c_${rec.itemId}",
+                                    isReply = rec.kind == ExtractedItemKind.REPLY,
+                                    commentId = rec.itemId,
+                                    parentCommentId = rec.parentCommentId,
+                                    username = rec.username,
+                                    userId = rec.userId,
+                                    text = rec.text,
+                                    createdAtUtc = rec.createdAtUtc,
+                                    likeCount = rec.likeCount,
+                                    referenceUrl = rec.referenceUrl,
+                                ),
+                            )
+                            ExtractedItemKind.POST_LIKE -> if (includePostLikes) {
+                                addMatch(
+                                    BulkPostCommentMatch(
+                                        uniqueKey = "plike_${parsed.shortcode}",
+                                        isReply = false,
+                                        isPostLike = true,
+                                        commentId = "",
+                                        username = rec.username,
+                                        userId = rec.userId,
+                                        text = "این پست را لایک کرده است",
+                                        createdAtUtc = rec.createdAtUtc,
+                                        likeCount = 0,
+                                        referenceUrl = parsed.canonicalPostUrl,
+                                    ),
+                                )
+                            }
+                            ExtractedItemKind.COMMENT_LIKE -> Unit
+                        }
+                    }
+                }
+
+                // 2. Fetch live comments + nested child replies
+                var scannedCount = 0
+                var cursor: Pair<String, String>? = null
+                var page = 0
+                val seenCursors = HashSet<String>()
+                var host = "https://www.instagram.com"
+                val parentsNeedingChildFetch = mutableListOf<String>()
+
+                do {
+                    currentCoroutineContext().ensureActive()
+                    val suffix = buildString {
+                        append("/api/v1/media/$mediaId/comments/?can_support_threading=true&permalink_enabled=false")
+                        if (cursor != null) {
+                            append("&${cursor.first}=").append(URLEncoder.encode(cursor.second, "UTF-8"))
+                        }
+                    }
+                    var cJson = tryGetJson("$host$suffix", account, "BulkSearch")
+                    if (cJson == null && host.contains("www.")) {
+                        host = "https://i.instagram.com"
+                        cJson = tryGetJson("$host$suffix", account, "BulkSearch")
+                    }
+                    if (cJson == null) break
+                    page++
+                    val arr = cJson.optJSONArray("comments") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val cObj = arr.optJSONObject(i) ?: continue
+                        scannedCount++
+                        val parentRec = coreClient.parseCommentObject(cObj, parsed.postType, parsed.shortcode, null)
+                        if (parentRec != null) {
+                            if (matchesTarget(parentRec.userId, parentRec.username)) {
+                                addMatch(
+                                    BulkPostCommentMatch(
+                                        uniqueKey = "c_${parentRec.itemId}",
+                                        isReply = false,
+                                        commentId = parentRec.itemId,
+                                        username = parentRec.username,
+                                        userId = parentRec.userId,
+                                        text = parentRec.text,
+                                        createdAtUtc = parentRec.createdAtUtc,
+                                        likeCount = parentRec.likeCount,
+                                        referenceUrl = parentRec.referenceUrl,
+                                    ),
+                                )
+                            }
+                            val previewChildren = cObj.optJSONArray("preview_child_comments") ?: JSONArray()
+                            for (j in 0 until previewChildren.length()) {
+                                val childObj = previewChildren.optJSONObject(j) ?: continue
+                                scannedCount++
+                                coreClient.parseCommentObject(childObj, parsed.postType, parsed.shortcode, parentRec.itemId)?.let { ch ->
+                                    if (matchesTarget(ch.userId, ch.username)) {
+                                        addMatch(
+                                            BulkPostCommentMatch(
+                                                uniqueKey = "c_${ch.itemId}",
+                                                isReply = true,
+                                                commentId = ch.itemId,
+                                                parentCommentId = parentRec.itemId,
+                                                username = ch.username,
+                                                userId = ch.userId,
+                                                text = ch.text,
+                                                createdAtUtc = ch.createdAtUtc,
+                                                likeCount = ch.likeCount,
+                                                referenceUrl = ch.referenceUrl,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                            if (parentRec.replyCount > previewChildren.length() && parentsNeedingChildFetch.size < 25) {
+                                parentsNeedingChildFetch.add(parentRec.itemId)
+                            }
+                        }
+                    }
+
+                    val nMin = cJson.optString("next_min_id").takeIf { it.isNotBlank() && it != "null" }
+                    val nMax = cJson.optString("next_max_id").takeIf { it.isNotBlank() && it != "null" }
+                    cursor = when {
+                        nMin != null && seenCursors.add("min:$nMin") -> "min_id" to nMin
+                        nMax != null && seenCursors.add("max:$nMax") -> "max_id" to nMax
+                        else -> null
+                    }
+                    if (cursor != null) coreClient.antiBanPause(220L, 420L, idx + page)
+                } while (cursor != null && page < 12)
+
+                // Fetch nested child replies for parents with unshown replies
+                for (parentId in parentsNeedingChildFetch) {
+                    currentCoroutineContext().ensureActive()
+                    val childResp = tryGetJson(
+                        "https://www.instagram.com/api/v1/media/$mediaId/comments/$parentId/child_comments/",
+                        account,
+                        "BulkSearch",
+                    ) ?: tryGetJson(
+                        "https://i.instagram.com/api/v1/media/$mediaId/comments/$parentId/child_comments/",
+                        account,
+                        "BulkSearch",
+                    )
+                    val childArr = childResp?.optJSONArray("child_comments") ?: JSONArray()
+                    for (j in 0 until childArr.length()) {
+                        val cObj = childArr.optJSONObject(j) ?: continue
+                        scannedCount++
+                        coreClient.parseCommentObject(cObj, parsed.postType, parsed.shortcode, parentId)?.let { ch ->
+                            if (matchesTarget(ch.userId, ch.username)) {
+                                addMatch(
+                                    BulkPostCommentMatch(
+                                        uniqueKey = "c_${ch.itemId}",
+                                        isReply = true,
+                                        commentId = ch.itemId,
+                                        parentCommentId = parentId,
+                                        username = ch.username,
+                                        userId = ch.userId,
+                                        text = ch.text,
+                                        createdAtUtc = ch.createdAtUtc,
+                                        likeCount = ch.likeCount,
+                                        referenceUrl = ch.referenceUrl,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. Optional Post Likes check
+                if (includePostLikes && !matchesByKey.containsKey("plike_${parsed.shortcode}")) {
+                    val likersJson = tryGetJson(
+                        "https://www.instagram.com/api/v1/media/$mediaId/likers/",
+                        account,
+                        "BulkSearch",
+                    ) ?: tryGetJson(
+                        "https://i.instagram.com/api/v1/media/$mediaId/likers/",
+                        account,
+                        "BulkSearch",
+                    )
+                    val usersArr = likersJson?.optJSONArray("users") ?: JSONArray()
+                    for (uIdx in 0 until usersArr.length()) {
+                        val uObj = usersArr.optJSONObject(uIdx) ?: continue
+                        val uPk = uObj.optString("pk").ifBlank { uObj.optString("id") }
+                        val uName = uObj.optString("username")
+                        if (matchesTarget(uPk, uName)) {
+                            addMatch(
+                                BulkPostCommentMatch(
+                                    uniqueKey = "plike_${parsed.shortcode}",
+                                    isReply = false,
+                                    isPostLike = true,
+                                    commentId = "",
+                                    username = uName.ifBlank { targetUname },
+                                    userId = uPk.ifBlank { targetUid },
+                                    text = "این پست را لایک کرده است",
+                                    createdAtUtc = meta?.takenAtUtc ?: 0L,
+                                    likeCount = 0,
+                                    referenceUrl = parsed.canonicalPostUrl,
+                                ),
+                            )
+                            break
+                        }
+                    }
+                }
+
+                val matchList = matchesByKey.values.toList()
+                val doneItem = baseItem.copy(
+                    status = if (matchList.isNotEmpty()) BulkPostScanStatus.MATCHED else BulkPostScanStatus.NOT_FOUND,
+                    postOwnerUsername = postOwner,
+                    scannedCommentCount = scannedCount,
+                    matches = matchList,
+                )
+                onItemUpdated(doneItem)
+                finalResults.add(doneItem)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: InstagramSessionExpiredException) {
+                throw e
+            } catch (e: Exception) {
+                val errItem = baseItem.copy(
+                    status = BulkPostScanStatus.ERROR,
+                    errorMessage = e.message ?: "خطا در بررسی پست",
+                )
+                onItemUpdated(errItem)
+                finalResults.add(errItem)
+            }
+
+            if (idx < postUrls.lastIndex) {
+                coreClient.antiBanPause(320L, 620L, idx + 1)
+            }
+        }
+
+        AppLogger.success(
+            "BulkSearch",
+            "جستجوی دسته‌جمعی پایان یافت",
+            "posts=${finalResults.size} | matchedPosts=${finalResults.count { it.status == BulkPostScanStatus.MATCHED }}",
+        )
+        resolvedProfile to finalResults
+    }
+
     suspend fun sendTelegramMessage(
         botToken: String,
         chatId: String,
         text: String,
     ) = withContext(Dispatchers.IO) {
+        coreClient.ensureNetworkTunnelReady()
         val rawToken = InstagramProfileTextParser.normalizeDigits(botToken).trim()
         val cleanToken = if (rawToken.startsWith("bot", ignoreCase = true) && rawToken.drop(3).contains(":")) {
             rawToken.substring(3).trim()

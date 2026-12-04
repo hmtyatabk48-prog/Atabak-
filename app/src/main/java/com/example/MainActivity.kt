@@ -27,8 +27,10 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.domain.model.ServerModeChoice
 import com.example.ui.components.ProfileInfoDialog
 import com.example.ui.screens.AccountsScreen
+import com.example.ui.screens.BulkCommentSearchScreen
 import com.example.ui.screens.ConnectScreen
 import com.example.ui.screens.DmQueueScreen
 import com.example.ui.screens.ExtractScreen
@@ -41,6 +43,7 @@ import com.example.ui.screens.LogsScreen
 import com.example.ui.screens.ProfileLookupScreen
 import com.example.ui.screens.ResultsTableScreen
 import com.example.ui.screens.SearchScreen
+import com.example.ui.screens.ServerModeScreen
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.InstaCommentTheme
 import com.example.ui.viewmodel.AutomationUiEvent
@@ -56,6 +59,8 @@ object AppRoutes {
     const val ROUTE_EXTRACT = "extract"
     const val ROUTE_RESULTS = "results"
     const val ROUTE_SEARCH = "search"
+    const val ROUTE_BULK_COMMENT_SEARCH = "bulk_comment_search"
+    const val ROUTE_SERVER_MODE = "server_mode"
     const val ROUTE_ACCOUNTS = "accounts"
     const val ROUTE_PROFILE_LOOKUP = "profile_lookup"
     const val ROUTE_INFO_GATHER = "info_gather"
@@ -123,6 +128,8 @@ fun InstaCommentRoot(
     automationViewModel: AutomationViewModel = viewModel(),
 ) {
     val isSessionInitialized by viewModel.isSessionInitialized.collectAsStateWithLifecycle()
+    val serverConfig by viewModel.serverConfig.collectAsStateWithLifecycle()
+    val serverStatus by viewModel.serverStatus.collectAsStateWithLifecycle()
     val account by viewModel.accountState.collectAsStateWithLifecycle()
     val savedAccounts by viewModel.savedAccounts.collectAsStateWithLifecycle()
     val isVerifyingLogin by viewModel.isVerifyingLogin.collectAsStateWithLifecycle()
@@ -132,6 +139,7 @@ fun InstaCommentRoot(
     val extractState by viewModel.extractState.collectAsStateWithLifecycle()
     val resultsState by viewModel.resultsState.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val bulkSearchState by viewModel.bulkSearchState.collectAsStateWithLifecycle()
     val profileLookupState by viewModel.profileLookupState.collectAsStateWithLifecycle()
     val profileSheetState by viewModel.profileSheetState.collectAsStateWithLifecycle()
     val infoGatherState by viewModel.infoGatherState.collectAsStateWithLifecycle()
@@ -147,7 +155,8 @@ fun InstaCommentRoot(
         logEntries.count { it.level == LogLevel.ERROR }
     }
 
-    if (!isSessionInitialized) {
+    val loadedServerConfig = serverConfig
+    if (!isSessionInitialized || loadedServerConfig == null) {
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center,
@@ -157,13 +166,45 @@ fun InstaCommentRoot(
         return
     }
 
+    if (!loadedServerConfig.hasChosenMode || loadedServerConfig.modeChoice == ServerModeChoice.UNDECIDED) {
+        ServerModeScreen(
+            initialConfig = loadedServerConfig,
+            status = serverStatus,
+            allowBackDismiss = false,
+            onSelectDirectMode = { viewModel.selectDirectServerMode() },
+            onSetupPersonalServer = { host, port, user, pass ->
+                viewModel.setupAndConnectPersonalServer(host, port, user, pass)
+            },
+            onDismiss = {},
+        )
+        return
+    }
+
     val activeAccount = account
     if (activeAccount == null) {
         var showInAppAuthScreen by remember { mutableStateOf(false) }
         var openSessionDialog by remember { mutableStateOf(false) }
         var showPreLoginLogs by remember { mutableStateOf(false) }
+        var showPreLoginServerMode by remember { mutableStateOf(false) }
 
-        if (showPreLoginLogs) {
+        if (showPreLoginServerMode) {
+            ServerModeScreen(
+                initialConfig = loadedServerConfig,
+                status = serverStatus,
+                allowBackDismiss = true,
+                onSelectDirectMode = {
+                    viewModel.selectDirectServerMode {
+                        showPreLoginServerMode = false
+                    }
+                },
+                onSetupPersonalServer = { host, port, user, pass ->
+                    viewModel.setupAndConnectPersonalServer(host, port, user, pass) {
+                        showPreLoginServerMode = false
+                    }
+                },
+                onDismiss = { showPreLoginServerMode = false },
+            )
+        } else if (showPreLoginLogs) {
             LogsScreen(onNavigateBack = { showPreLoginLogs = false })
         } else if (showInAppAuthScreen) {
             InstagramAuthScreen(
@@ -196,6 +237,9 @@ fun InstaCommentRoot(
                 isVerifying = isVerifyingLogin,
                 loginError = loginError,
                 openSessionDialogInitially = openSessionDialog,
+                serverConfig = loadedServerConfig,
+                serverStatus = serverStatus,
+                onOpenServerMode = { showPreLoginServerMode = true },
                 onOpenInAppAuth = {
                     openSessionDialog = false
                     showInAppAuthScreen = true
@@ -307,12 +351,17 @@ fun InstaCommentRoot(
                 accountCount = savedAccounts.size,
                 recentBatches = recentBatches,
                 logErrorCount = logErrorCount,
+                serverConfig = loadedServerConfig,
+                serverStatus = serverStatus,
                 onOpenExtract = {
                     viewModel.resetExtractFlow()
                     navController.navigate(AppRoutes.ROUTE_EXTRACT)
                 },
                 onOpenSearch = {
                     navController.navigate(AppRoutes.ROUTE_SEARCH)
+                },
+                onOpenBulkCommentSearch = {
+                    navController.navigate(AppRoutes.ROUTE_BULK_COMMENT_SEARCH)
                 },
                 onOpenProfileLookup = {
                     navController.navigate(AppRoutes.ROUTE_PROFILE_LOOKUP)
@@ -328,6 +377,9 @@ fun InstaCommentRoot(
                 },
                 onOpenExtractedPosts = {
                     navController.navigate(AppRoutes.ROUTE_EXTRACTED_POSTS)
+                },
+                onOpenServerMode = {
+                    navController.navigate(AppRoutes.ROUTE_SERVER_MODE)
                 },
                 onOpenAccounts = {
                     viewModel.clearLoginError()
@@ -525,6 +577,44 @@ fun InstaCommentRoot(
                 onDeleteBatch = viewModel::deleteBatch,
                 onRefreshMedia = viewModel::refreshPostMetadataForBatch,
                 onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_BULK_COMMENT_SEARCH) {
+            BulkCommentSearchScreen(
+                state = bulkSearchState,
+                onLinksInputChange = viewModel::updateBulkLinksInput,
+                onTargetUserInputChange = viewModel::updateBulkTargetInput,
+                onIncludeLikesChange = viewModel::updateBulkIncludeLikes,
+                onOnlyShowMatchedChange = viewModel::updateBulkOnlyShowMatched,
+                onStartSearch = viewModel::startBulkCommentSearch,
+                onStopSearch = viewModel::stopBulkCommentSearch,
+                onExtractPost = { postUrl ->
+                    viewModel.prefillExtractUrl(postUrl)
+                    navController.navigate(AppRoutes.ROUTE_EXTRACT)
+                },
+                onInspectProfile = viewModel::inspectProfile,
+                onOpenLogs = { navController.navigate(AppRoutes.ROUTE_LOGS) },
+                onNavigateBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(AppRoutes.ROUTE_SERVER_MODE) {
+            ServerModeScreen(
+                initialConfig = loadedServerConfig,
+                status = serverStatus,
+                allowBackDismiss = true,
+                onSelectDirectMode = {
+                    viewModel.selectDirectServerMode {
+                        navController.popBackStack()
+                    }
+                },
+                onSetupPersonalServer = { host, port, user, pass ->
+                    viewModel.setupAndConnectPersonalServer(host, port, user, pass) {
+                        navController.popBackStack()
+                    }
+                },
+                onDismiss = { navController.popBackStack() },
             )
         }
 

@@ -11,9 +11,12 @@ import com.example.data.remote.ActivityGatherProgress
 import com.example.data.remote.InstagramApiClient
 import com.example.data.remote.InstagramExtendedApiClient
 import com.example.data.remote.InstagramSessionExpiredException
+import com.example.data.remote.PersonalServerManager
 import com.example.data.remote.WebViewUserHint
 import com.example.domain.model.ActivityGatherItem
 import com.example.domain.model.ActivityGatherKind
+import com.example.domain.model.BulkPostScanItemResult
+import com.example.domain.model.BulkPostScanStatus
 import com.example.domain.model.ExtractedItemKind
 import com.example.domain.model.ExtractedRecord
 import com.example.domain.model.ExtractionBatch
@@ -25,6 +28,9 @@ import com.example.domain.model.InstagramProfileInfo
 import com.example.domain.model.ParsedInstagramUrl
 import com.example.domain.model.PostMetadata
 import com.example.domain.model.SearchCommentResult
+import com.example.domain.model.ServerConnectionConfig
+import com.example.domain.model.ServerModeChoice
+import com.example.domain.model.ServerStatusSnapshot
 import com.example.util.AppLogger
 import com.example.util.InstagramUrlParser
 import com.example.util.ProfileLookupTarget
@@ -130,6 +136,17 @@ data class InfoGatherUiState(
     val items: List<ActivityGatherItem> = emptyList(),
 )
 
+data class BulkCommentSearchUiState(
+    val linksInput: String = "",
+    val targetUserInput: String = "",
+    val includePostLikes: Boolean = false,
+    val onlyShowMatched: Boolean = false,
+    val isScanning: Boolean = false,
+    val error: String? = null,
+    val targetProfile: InstagramProfileInfo? = null,
+    val results: List<BulkPostScanItemResult> = emptyList(),
+)
+
 sealed interface UiEvent {
     data class NavigateToResults(val batchId: String) : UiEvent
     data class ShowMessage(val message: String) : UiEvent
@@ -143,6 +160,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val historyRepository = ExtractionHistoryRepository(dao)
     private val apiClient = InstagramApiClient(application)
     private val extendedApiClient = InstagramExtendedApiClient(apiClient)
+    private val serverManager = PersonalServerManager.getInstance(application)
+
+    private val _serverConfig = MutableStateFlow<ServerConnectionConfig?>(null)
+    val serverConfig: StateFlow<ServerConnectionConfig?> = _serverConfig.asStateFlow()
+
+    val serverStatus: StateFlow<ServerStatusSnapshot> = serverManager.status
 
     private val _isSessionInitialized = MutableStateFlow(false)
     val isSessionInitialized: StateFlow<Boolean> = _isSessionInitialized.asStateFlow()
@@ -208,6 +231,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _infoGatherState = MutableStateFlow(InfoGatherUiState())
     val infoGatherState: StateFlow<InfoGatherUiState> = _infoGatherState.asStateFlow()
 
+    private val _bulkSearchState = MutableStateFlow(BulkCommentSearchUiState())
+    val bulkSearchState: StateFlow<BulkCommentSearchUiState> = _bulkSearchState.asStateFlow()
+
     private val _events = MutableSharedFlow<UiEvent>()
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -215,8 +241,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var filterJob: Job? = null
     private var previewMetaJob: Job? = null
     private var infoGatherJob: Job? = null
+    private var bulkSearchJob: Job? = null
     @Volatile
     private var latestSnapshot: List<ExtractedRecord> = emptyList()
+
+    init {
+        viewModelScope.launch {
+            val savedCfg = serverManager.getSavedConfig()
+            _serverConfig.value = savedCfg
+            if (savedCfg.hasChosenMode &&
+                savedCfg.modeChoice == ServerModeChoice.PERSONAL_SERVER &&
+                savedCfg.sshHost.isNotBlank()
+            ) {
+                serverManager.ensureTunnelReadyIfPersonalMode(forceInstallIfMissing = false)
+            }
+        }
+    }
+
+    fun selectDirectServerMode(onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            serverManager.switchToDirectDeviceMode()
+            _serverConfig.value = serverManager.getSavedConfig()
+            _events.emit(UiEvent.ShowMessage("حالت اتصال مستقیم گوشی فعال شد"))
+            onComplete()
+        }
+    }
+
+    fun setupAndConnectPersonalServer(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            val res = serverManager.setupAndConnectPersonalServer(
+                host = host,
+                port = port,
+                username = username,
+                password = password,
+            )
+            _serverConfig.value = serverManager.getSavedConfig()
+            if (res.isSuccess) {
+                val country = serverStatus.value.remoteIpCountry.ifBlank { host }
+                _events.emit(UiEvent.ShowMessage("سرور شخصی متصل شد ($country)"))
+                onSuccess()
+            } else {
+                _events.emit(
+                    UiEvent.ShowMessage(
+                        res.exceptionOrNull()?.message ?: "خطا در نصب یا اتصال به سرور شخصی",
+                    ),
+                )
+            }
+        }
+    }
 
     fun clearLoginError() {
         _loginError.value = null
@@ -417,6 +495,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         previewMetaJob?.cancel()
         latestSnapshot = emptyList()
         _extractState.value = ExtractUiState()
+    }
+
+    fun prefillExtractUrl(url: String) {
+        resetExtractFlow()
+        updateUrlInput(url)
+        validateAndProceedUrl()
     }
 
     fun startExtraction(type: ExtractionType) {
@@ -902,7 +986,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         viewModelScope.launch {
             try {
-                val info = extendedApiClient.fetchUserProfile(clean, account)
+                val parsed = InstagramUrlParser.parseProfileInput(clean)
+                val knownHint = if (parsed is ProfileLookupTarget.ByUserId) {
+                    withContext(Dispatchers.IO) {
+                        historyRepository.findBestUsernameForUserId(parsed.userId).orEmpty()
+                    }
+                } else {
+                    ""
+                }
+                val info = extendedApiClient.fetchUserProfile(clean, account, knownUsernameHint = knownHint)
                 _profileSheetState.update {
                     it.copy(isLoading = false, profile = info, error = null)
                 }
@@ -953,7 +1045,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val info = extendedApiClient.fetchUserProfile(raw, account)
+                val parsed = InstagramUrlParser.parseProfileInput(raw)
+                val knownHint = if (parsed is ProfileLookupTarget.ByUserId) {
+                    withContext(Dispatchers.IO) {
+                        historyRepository.findBestUsernameForUserId(parsed.userId).orEmpty()
+                    }
+                } else {
+                    ""
+                }
+                val info = extendedApiClient.fetchUserProfile(raw, account, knownUsernameHint = knownHint)
                 _profileLookupState.update {
                     it.copy(isLoading = false, profile = info, error = null)
                 }
@@ -1052,12 +1152,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 batch.postUrl to batch.postMetadata?.ownerUsername.orEmpty()
             }
 
+            val knownHint = if (preUserId.isNotBlank()) {
+                withContext(Dispatchers.IO) {
+                    historyRepository.findBestUsernameForUserId(preUserId).orEmpty()
+                }
+            } else {
+                ""
+            }
+
             try {
                 val report = extendedApiClient.gatherUserActivity(
                     targetInput = raw,
                     extraScopesInput = extraScopes,
                     savedPostsToInclude = savedPostsToInclude,
                     account = account,
+                    knownUsernameHint = knownHint,
+                    hasLocalDbRecords = initialDbItems.isNotEmpty(),
                     onProgress = { prog ->
                         _infoGatherState.update { state ->
                             state.copy(
@@ -1099,6 +1209,122 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isLoading = false,
                         error = e.message ?: "خطا در جمع‌آوری اطلاعات فعالیت کاربر",
+                    )
+                }
+            }
+        }
+    }
+
+    // ===================== Bulk Post Links × Target User Comment Finder =====================
+
+    fun updateBulkLinksInput(value: String) {
+        _bulkSearchState.update { it.copy(linksInput = value, error = null) }
+    }
+
+    fun updateBulkTargetInput(value: String) {
+        _bulkSearchState.update { it.copy(targetUserInput = value, error = null) }
+    }
+
+    fun updateBulkIncludeLikes(enabled: Boolean) {
+        _bulkSearchState.update { it.copy(includePostLikes = enabled) }
+    }
+
+    fun updateBulkOnlyShowMatched(onlyMatched: Boolean) {
+        _bulkSearchState.update { it.copy(onlyShowMatched = onlyMatched) }
+    }
+
+    fun stopBulkCommentSearch() {
+        bulkSearchJob?.cancel()
+        _bulkSearchState.update { it.copy(isScanning = false) }
+    }
+
+    fun startBulkCommentSearch() {
+        val snapshot = _bulkSearchState.value
+        val parsedUrls = InstagramUrlParser.extractPostUrlsFromText(snapshot.linksInput)
+        if (parsedUrls.isEmpty()) {
+            _bulkSearchState.update {
+                it.copy(error = "حداقل یک لینک معتبر پست یا ریلز اینستاگرام وارد کنید.")
+            }
+            return
+        }
+        val targetRaw = snapshot.targetUserInput.trim()
+        val parsedTarget = InstagramUrlParser.parseProfileInput(targetRaw)
+        if (parsedTarget == null) {
+            _bulkSearchState.update {
+                it.copy(error = "شناسه، نام کاربری (@username) یا لینک پروفایل کاربر هدف را وارد کنید.")
+            }
+            return
+        }
+        val account = accountState.value
+        if (account == null) {
+            _bulkSearchState.update { it.copy(error = "ابتدا به حساب اینستاگرام متصل شوید.") }
+            return
+        }
+
+        bulkSearchJob?.cancel()
+        val initialPlaceholders = parsedUrls.map { parsed ->
+            BulkPostScanItemResult(
+                postUrl = parsed.canonicalPostUrl,
+                shortcode = parsed.shortcode,
+                postType = parsed.postType,
+                status = BulkPostScanStatus.PENDING,
+            )
+        }
+        _bulkSearchState.update {
+            it.copy(
+                isScanning = true,
+                error = null,
+                targetProfile = null,
+                results = initialPlaceholders,
+            )
+        }
+
+        bulkSearchJob = viewModelScope.launch {
+            try {
+                val knownHint = if (parsedTarget is ProfileLookupTarget.ByUserId) {
+                    withContext(Dispatchers.IO) {
+                        historyRepository.findBestUsernameForUserId(parsedTarget.userId).orEmpty()
+                    }
+                } else {
+                    ""
+                }
+                val savedByShortcode = withContext(Dispatchers.IO) {
+                    parsedUrls.associate { parsed ->
+                        parsed.shortcode to historyRepository.findSavedRecordsByShortcode(parsed.shortcode)
+                    }
+                }
+                val (resolvedProfile, finalResults) = extendedApiClient.searchTargetUserInBulkPosts(
+                    postUrls = parsedUrls,
+                    targetInput = targetRaw,
+                    knownUsernameHint = knownHint,
+                    includePostLikes = snapshot.includePostLikes,
+                    savedRecordsByShortcode = savedByShortcode,
+                    account = account,
+                    onItemUpdated = { updatedItem ->
+                        _bulkSearchState.update { state ->
+                            val replaced = state.results.map { existing ->
+                                if (existing.shortcode == updatedItem.shortcode) updatedItem else existing
+                            }
+                            state.copy(results = replaced)
+                        }
+                    },
+                )
+                _bulkSearchState.update {
+                    it.copy(
+                        isScanning = false,
+                        error = null,
+                        targetProfile = resolvedProfile,
+                        results = finalResults,
+                    )
+                }
+            } catch (_: CancellationException) {
+                _bulkSearchState.update { it.copy(isScanning = false) }
+            } catch (e: Exception) {
+                AppLogger.error("BulkSearch", "خطا در جستجوی گروهی کامنت", e.message.orEmpty())
+                _bulkSearchState.update {
+                    it.copy(
+                        isScanning = false,
+                        error = e.message ?: "خطا در جستجوی کامنت‌ها در لیست پست‌ها",
                     )
                 }
             }

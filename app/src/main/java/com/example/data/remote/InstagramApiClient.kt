@@ -48,6 +48,9 @@ class InstagramApiClient(appContext: Context? = null) {
     internal val webViewBridge: WebViewInstagramBridge? =
         appContext?.let { WebViewInstagramBridge.getInstance(it) }
 
+    internal val serverManager: PersonalServerManager? =
+        appContext?.let { PersonalServerManager.getInstance(it) }
+
     private val sessionClaims = ConcurrentHashMap<String, String>()
 
     internal val client: OkHttpClient = OkHttpClient.Builder()
@@ -56,7 +59,14 @@ class InstagramApiClient(appContext: Context? = null) {
         .writeTimeout(25, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
+        .apply {
+            serverManager?.let { proxySelector(it.okHttpProxySelector) }
+        }
         .build()
+
+    internal suspend fun ensureNetworkTunnelReady() {
+        serverManager?.ensureTunnelReadyIfPersonalMode(forceInstallIfMissing = false)
+    }
 
     internal data class RedirectCallOutcome(
         val code: Int,
@@ -210,6 +220,7 @@ class InstagramApiClient(appContext: Context? = null) {
     }
 
     suspend fun refreshAccountSession(account: InstagramAccount): InstagramAccount = withContext(Dispatchers.IO) {
+        ensureNetworkTunnelReady()
         AppLogger.info("Auth", "شروع بروزرسانی خودکار نشست @${account.username}")
         var workingCookie = account.sessionCookie
         var workingCsrf = account.csrfToken
@@ -251,6 +262,7 @@ class InstagramApiClient(appContext: Context? = null) {
         userAgent: String = WEB_DESKTOP_USER_AGENT,
         webViewHint: WebViewUserHint? = null,
     ): InstagramAccount = withContext(Dispatchers.IO) {
+        ensureNetworkTunnelReady()
         val rawInput = cookieHeader.trim().replace("\n", " ").replace("\r", "")
         if (rawInput.isBlank()) {
             throw InstagramSessionExpiredException("لطفاً سشن آیدی یا کوکی معتبر اینستاگرام را وارد کنید.")
@@ -1286,12 +1298,12 @@ class InstagramApiClient(appContext: Context? = null) {
                         }
                     }
 
-                    // Live Chromium WebView fallback: open comment permalink and click "likes" count dialog
+                    // Live Chromium WebView fallback: open comment permalink, long-press heart & click likes dialog
                     if ((likersJson == null || (likersJson.optJSONArray("users")?.length() ?: 0) == 0) &&
                         likePage == 0 &&
                         targetComment.likeCount > 0 &&
                         webViewBridge != null &&
-                        webViewFallbackAttempts < 8
+                        webViewFallbackAttempts < 25
                     ) {
                         webViewFallbackAttempts++
                         val wvRes = runCatching {
@@ -1335,6 +1347,8 @@ class InstagramApiClient(appContext: Context? = null) {
                                 )
                             }
                         }
+                        onSnapshotUpdated(records.toList())
+                        antiBanPause(450L, 850L, webViewFallbackAttempts)
                     }
 
                     if (likersJson == null) break
@@ -1744,6 +1758,7 @@ class InstagramApiClient(appContext: Context? = null) {
     }
 
     suspend fun isSessionActuallyValid(account: InstagramAccount): Boolean = withContext(Dispatchers.IO) {
+        ensureNetworkTunnelReady()
         val checkUrl = "https://www.instagram.com/api/v1/accounts/current_user/?edit=true"
         val viaApi = runCatching {
             val resp = executeJsonGetWithCookies(
@@ -1804,6 +1819,7 @@ class InstagramApiClient(appContext: Context? = null) {
         preferWebView: Boolean = false,
     ): WebViewHtmlSnapshot? {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) return null
+        ensureNetworkTunnelReady()
         val ua = account.userAgent.ifBlank { WEB_DESKTOP_USER_AGENT }
         val shortUrl = shortUrlForLog(url)
 
@@ -1873,6 +1889,7 @@ class InstagramApiClient(appContext: Context? = null) {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
+        ensureNetworkTunnelReady()
         val request = Request.Builder()
             .url(url)
             .get()
@@ -2006,6 +2023,7 @@ class InstagramApiClient(appContext: Context? = null) {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
+        ensureNetworkTunnelReady()
         val isSubdomainApi = url.startsWith("https://i.instagram.com", ignoreCase = true)
         val effectiveUa = if (isSubdomainApi) {
             MOBILE_APP_USER_AGENT
@@ -2238,6 +2256,7 @@ class InstagramApiClient(appContext: Context? = null) {
         if (!InstagramUrlParser.isSafeInstagramHttpsUrl(url)) {
             throw InstagramApiException("آدرس درخواست نامعتبر است.")
         }
+        ensureNetworkTunnelReady()
         val isSubdomainApi = url.startsWith("https://i.instagram.com", ignoreCase = true)
         val effectiveUa = if (isSubdomainApi) {
             MOBILE_APP_USER_AGENT

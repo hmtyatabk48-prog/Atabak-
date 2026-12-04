@@ -83,6 +83,16 @@ interface ExtractionDao {
     @Query("SELECT * FROM extracted_records WHERE parentCommentId = :parentId ORDER BY createdAtUtc ASC")
     suspend fun findRepliesForComment(parentId: String): List<ExtractedRecordEntity>
 
+    @Query(
+        """
+        SELECT username FROM extracted_records
+        WHERE userId = :userId AND username != ''
+        ORDER BY rowId DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun findBestUsernameForUserId(userId: String): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBatch(batch: ExtractionBatchEntity)
 

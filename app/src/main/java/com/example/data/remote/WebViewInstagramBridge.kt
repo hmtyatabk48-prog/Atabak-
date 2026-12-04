@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
@@ -79,6 +81,7 @@ data class WebViewDmScanResult(
     val threadIdByUsername: Map<String, String> = emptyMap(),
     val threadMessagesByThreadId: Map<String, List<String>> = emptyMap(),
     val sharedPostUrlsByThreadId: Map<String, List<String>> = emptyMap(),
+    val preApprovalPostUrlsByThreadId: Map<String, List<String>> = emptyMap(),
 )
 
 /**
@@ -1069,12 +1072,44 @@ class WebViewInstagramBridge private constructor(
                 )
             }
 
-            // Type messageText into Lexical / React composer and click Send / press Enter
-            val sendRes = evalJsString(
+            // Guard: if the confirmation / approval text is already the most recent bubble in thread, skip duplicate send
+            val checkSnippet = messageText.trim().take(36)
+            val alreadyDeliveredJson = evalJsString(
                 wv,
                 """
                 (function(){
-                    var msg = ${JSONObject.quote(messageText)};
+                    var snip = ${JSONObject.quote(checkSnippet)};
+                    var href = window.location.href || '';
+                    var m = href.match(/\/direct\/t\/(\d+)/);
+                    var rows = document.querySelectorAll('[role="row"], [role="gridcell"]');
+                    var tail = [];
+                    for (var i = Math.max(0, rows.length - 4); i < rows.length; i++) {
+                        tail.push(rows[i].innerText || '');
+                    }
+                    var tailJoined = tail.join('\n');
+                    return JSON.stringify({
+                        threadId: m ? m[1] : '',
+                        alreadyPresent: snip.length >= 16 && tailJoined.indexOf(snip) >= 0
+                    });
+                })();
+                """.trimIndent(),
+                1800L,
+            )
+            val preObj = runCatching { JSONObject(alreadyDeliveredJson ?: "{}") }.getOrNull()
+            val preTid = preObj?.optString("threadId").orEmpty()
+            if (preTid.isNotBlank()) resolvedThreadId = preTid
+            if (preObj?.optBoolean("alreadyPresent", false) == true &&
+                (messageText.contains("✅ صفحه شما") || messageText.contains("کد اتصال هوشمند"))
+            ) {
+                AppLogger.info("WebViewDM", "پیام تأیید قبلاً در انتهای چت وجود دارد؛ جلوگیری از ارسال تکراری", "@$cleanTarget")
+                return@withLock WebViewDmSendResult(sent = true, threadId = resolvedThreadId)
+            }
+
+            // Step 1: Clear composer cleanly before typing so old drafts / previous attempts never concatenate
+            val prepareRes = evalJsString(
+                wv,
+                """
+                (function(){
                     var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
                     var ta = document.querySelector('textarea[placeholder*="Message"], textarea[placeholder*="پیام"]');
                     if (box) {
@@ -1082,34 +1117,135 @@ class WebViewInstagramBridge private constructor(
                         box.focus();
                         try {
                             document.execCommand('selectAll', false, null);
+                            document.execCommand('delete', false, null);
+                        } catch (e) {}
+                        return 'box_ready';
+                    } else if (ta) {
+                        ta.focus();
+                        var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                        setter.call(ta, '');
+                        ta.dispatchEvent(new Event('input', { bubbles: true }));
+                        return 'ta_ready';
+                    }
+                    return 'no_box';
+                })();
+                """.trimIndent(),
+                2000L,
+            ).orEmpty()
+
+            if (prepareRes == "no_box") {
+                return@withLock WebViewDmSendResult(sent = false, threadId = resolvedThreadId, error = "خطا در پیدا کردن کادر متن پیام")
+            }
+
+            kotlinx.coroutines.delay(120L)
+
+            // Step 2: Single async-verified Lexical / React insertion (NEVER double-fire in the same JS tick)
+            evalJsString(
+                wv,
+                """
+                (function(){
+                    var msg = ${JSONObject.quote(messageText)};
+                    var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
+                    var ta = document.querySelector('textarea[placeholder*="Message"], textarea[placeholder*="پیام"]');
+                    if (box) {
+                        box.focus();
+                        try {
                             document.execCommand('insertText', false, msg);
                         } catch (e) {}
-                        if ((box.innerText || '').trim().length === 0) {
-                            try {
-                                box.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: msg }));
-                            } catch (e2) {}
-                            box.textContent = msg;
-                            box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: msg }));
-                        }
-                        return 'typed_msg';
+                        return 'inserted';
                     } else if (ta) {
                         ta.focus();
                         var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
                         setter.call(ta, msg);
                         ta.dispatchEvent(new Event('input', { bubbles: true }));
-                        return 'typed_msg';
+                        return 'inserted';
                     }
                     return 'no_box';
                 })();
                 """.trimIndent(),
-                2500L,
+                2200L,
+            )
+
+            // Wait for Lexical's internal microtask flush before checking text length
+            kotlinx.coroutines.delay(240L)
+
+            val inspectTyped = evalJsString(
+                wv,
+                """
+                (function(){
+                    var msg = ${JSONObject.quote(messageText)};
+                    var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
+                    var ta = document.querySelector('textarea[placeholder*="Message"], textarea[placeholder*="پیام"]');
+                    if (box) {
+                        var cur = (box.innerText || '').trim();
+                        if (cur.length === 0) {
+                            box.focus();
+                            try {
+                                box.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: msg }));
+                            } catch (e2) {}
+                            return 'fallback_dispatched';
+                        }
+                        if (cur.length > Math.floor(msg.length * 1.45)) {
+                            box.focus();
+                            try {
+                                document.execCommand('selectAll', false, null);
+                                document.execCommand('delete', false, null);
+                            } catch (e3) {}
+                            return 'was_duplicated_cleared';
+                        }
+                        return 'ok:' + cur.length;
+                    } else if (ta) {
+                        return 'ok:' + ((ta.value || '').trim().length);
+                    }
+                    return 'no_box';
+                })();
+                """.trimIndent(),
+                2000L,
             ).orEmpty()
 
-            if (sendRes != "typed_msg") {
-                return@withLock WebViewDmSendResult(sent = false, threadId = resolvedThreadId, error = "خطا در وارد کردن متن پیام")
+            if (inspectTyped == "was_duplicated_cleared") {
+                kotlinx.coroutines.delay(140L)
+                evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        var msg = ${JSONObject.quote(messageText)};
+                        var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
+                        if (box) {
+                            box.focus();
+                            try {
+                                box.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: msg }));
+                            } catch (e) {}
+                            if ((box.innerText || '').trim().length === 0) {
+                                box.textContent = msg;
+                                box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: msg }));
+                            }
+                        }
+                        return 'done';
+                    })();
+                    """.trimIndent(),
+                    2000L,
+                )
+            } else if (inspectTyped == "fallback_dispatched") {
+                kotlinx.coroutines.delay(150L)
+                evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        var msg = ${JSONObject.quote(messageText)};
+                        var box = document.querySelector('div[role="textbox"][data-lexical-editor="true"], div[role="textbox"][contenteditable="true"], div[contenteditable="true"]');
+                        if (box && (box.innerText || '').trim().length === 0) {
+                            box.textContent = msg;
+                            box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: msg }));
+                        }
+                        return 'done';
+                    })();
+                    """.trimIndent(),
+                    2000L,
+                )
             }
 
-            kotlinx.coroutines.delay(600L)
+            kotlinx.coroutines.delay(450L)
 
             evalJsString(
                 wv,
@@ -1143,7 +1279,7 @@ class WebViewInstagramBridge private constructor(
 
             var sentConfirmed = false
             var finalTid = resolvedThreadId
-            val checkSnippet = messageText.take(24)
+            val shortVerifySnippet = messageText.trim().take(24)
             for (vStep in 0 until 5) {
                 kotlinx.coroutines.delay(if (vStep == 0) 1100L else 600L)
                 val verifyJson = evalJsString(
@@ -1158,7 +1294,7 @@ class WebViewInstagramBridge private constructor(
                         return JSON.stringify({
                             remainingLen: remaining.length,
                             threadId: m ? m[1] : '',
-                            hasBodySnippet: bodyTxt.indexOf(${JSONObject.quote(checkSnippet)}) >= 0
+                            hasBodySnippet: bodyTxt.indexOf(${JSONObject.quote(shortVerifySnippet)}) >= 0
                         });
                     })();
                     """.trimIndent(),
@@ -1323,6 +1459,7 @@ class WebViewInstagramBridge private constructor(
 
             val threadMessagesByThreadId = mutableMapOf<String, List<String>>()
             val sharedPostUrlsByThreadId = mutableMapOf<String, List<String>>()
+            val preApprovalPostUrlsByThreadId = mutableMapOf<String, List<String>>()
 
             suspend fun readCurrentlyOpenThread(uname: String, fallbackTid: String): String {
                 for (poll in 0 until 8) {
@@ -1348,17 +1485,30 @@ class WebViewInstagramBridge private constructor(
                             var href = window.location.href || '';
                             var m = href.match(/\/direct\/t\/(\d+)/);
                             var tid = m ? m[1] : '';
-                            var urls = [];
+                            var preUrls = [];
+                            var postUrls = [];
                             var rows = document.querySelectorAll('[role="row"], [role="gridcell"]');
                             if (rows.length > 0) {
+                                // Locate the chronological boundary where confirmation or pairing code occurred
+                                var anchorIdx = -1;
                                 for (var r = 0; r < rows.length; r++) {
+                                    var rt = (rows[r].innerText || '');
+                                    if (rt.indexOf('صفحه شما (@') >= 0 || rt.indexOf('تأیید شد') >= 0 || rt.indexOf('کد اتصال هوشمند') >= 0) {
+                                        anchorIdx = r;
+                                    }
+                                }
+                                for (var r2 = 0; r2 < rows.length; r2++) {
                                     var rowSeen = {};
-                                    var rowAnchors = rows[r].querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
+                                    var rowAnchors = rows[r2].querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
                                     for (var aIdx = 0; aIdx < rowAnchors.length; aIdx++) {
                                         var rh = rowAnchors[aIdx].href || rowAnchors[aIdx].getAttribute('href') || '';
                                         if (rh && !rowSeen[rh]) {
                                             rowSeen[rh] = true;
-                                            urls.push(rh);
+                                            if (anchorIdx >= 0 && r2 <= anchorIdx) {
+                                                preUrls.push(rh);
+                                            } else {
+                                                postUrls.push(rh);
+                                            }
                                         }
                                     }
                                 }
@@ -1366,7 +1516,7 @@ class WebViewInstagramBridge private constructor(
                                 var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
                                 for (var i = 0; i < anchors.length; i++) {
                                     var h = anchors[i].href || anchors[i].getAttribute('href') || '';
-                                    if (h) urls.push(h);
+                                    if (h) postUrls.push(h);
                                 }
                             }
                             var msgs = [];
@@ -1389,7 +1539,8 @@ class WebViewInstagramBridge private constructor(
                             }
                             return JSON.stringify({
                                 threadId: tid,
-                                urls: urls,
+                                preUrls: preUrls,
+                                urls: postUrls,
                                 msgs: msgs.slice(-40),
                                 payloads: payloads
                             });
@@ -1404,6 +1555,19 @@ class WebViewInstagramBridge private constructor(
                 if (actualTid.isNotBlank() && !actualTid.startsWith("web_")) {
                     threadIdByUsername[uname] = actualTid
                 }
+                val preList = mutableListOf<String>()
+                tObj.optJSONArray("preUrls")?.let { uArr ->
+                    for (i in 0 until uArr.length()) {
+                        val u = uArr.optString(i)
+                        if (u.isNotBlank()) preList.add(u)
+                    }
+                }
+                if (preList.isNotEmpty()) {
+                    val existingPre = preApprovalPostUrlsByThreadId.getOrPut(actualTid) { mutableListOf() }.toMutableList()
+                    existingPre.addAll(preList)
+                    preApprovalPostUrlsByThreadId[actualTid] = existingPre
+                }
+
                 val urlList = mutableListOf<String>()
                 tObj.optJSONArray("urls")?.let { uArr ->
                     for (i in 0 until uArr.length()) {
@@ -1492,7 +1656,7 @@ class WebViewInstagramBridge private constructor(
             AppLogger.info(
                 "WebViewDM",
                 "اسکن وب دایرکت انجام شد",
-                "threads=$inspectedCount • previews=${latestByUsername.size} • urls=${sharedPostUrlsByThreadId.values.sumOf { it.size }} • payloads=${allPayloads.size}",
+                "threads=$inspectedCount • previews=${latestByUsername.size} • pre=${preApprovalPostUrlsByThreadId.values.sumOf { it.size }} • post=${sharedPostUrlsByThreadId.values.sumOf { it.size }} • payloads=${allPayloads.size}",
             )
             WebViewDmScanResult(
                 capturedPayloads = allPayloads,
@@ -1501,13 +1665,15 @@ class WebViewInstagramBridge private constructor(
                 threadIdByUsername = threadIdByUsername,
                 threadMessagesByThreadId = threadMessagesByThreadId,
                 sharedPostUrlsByThreadId = sharedPostUrlsByThreadId,
+                preApprovalPostUrlsByThreadId = preApprovalPostUrlsByThreadId,
             )
         }
     }
 
     /**
-     * Opens a comment permalink in WebView, clicks the comment's likes count to open the likers modal,
-     * and collects captured XHR payloads + visible liker usernames.
+     * Opens a comment permalink in WebView, expands comments if needed, scrolls target comment row into
+     * view, performs a real 2.3-second Android MotionEvent + JS long-press on its heart icon (and
+     * falls back to clicking "N likes"), paginates the likers dialog, and returns DOM + XHR likers.
      */
     suspend fun fetchCommentLikersViaWebUi(
         commentUrl: String,
@@ -1522,47 +1688,219 @@ class WebViewInstagramBridge private constructor(
                 syncCookiesToManager(cookieHeader)
             }
             val wv = ensureWebViewOnMain(userAgent)
-            val loaded = navigateAndWait(wv, commentUrl, 18000L) ?: return@withLock WebViewCommentLikersResult()
+            val loaded = navigateAndWait(wv, commentUrl, 19000L) ?: return@withLock WebViewCommentLikersResult()
             if (loaded.contains("accounts/login", ignoreCase = true)) return@withLock WebViewCommentLikersResult()
 
-            kotlinx.coroutines.delay(1800L)
+            kotlinx.coroutines.delay(1900L)
             dismissBlockingDialogs(wv)
 
-            val clickLikesJs = """
+            // 1. Expand "View all comments" / "View replies" if collapsed
+            evalJsString(
+                wv,
+                """
                 (function(){
-                    var cid = ${JSONObject.quote(commentId)};
-                    var uname = ${JSONObject.quote(commentUsername.lowercase())};
-                    var targetedLink = cid ? document.querySelector('a[href*="/c/' + cid + '"]') : null;
-                    var container = targetedLink ? (targetedLink.closest('li, ul, div[role="button"], div') || document) : document;
-                    var candidates = container.querySelectorAll('a[href*="liked_by"], button, [role="button"], span');
-                    for (var i = 0; i < candidates.length; i++) {
-                        var t = (candidates[i].innerText || '').trim();
-                        if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(t) || /^(1\s*like|1\s*پسند)$/i.test(t)) {
-                            (candidates[i].closest('a, button, [role="button"]') || candidates[i]).click();
-                            return 'clicked_targeted:' + t;
+                    var btns = document.querySelectorAll('button, [role="button"], a, span');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = (btns[i].innerText || '').trim();
+                        if (/^(view all|view hidden|load more|view \d+ repl|مشاهده همه|بارگذاری|نمایش پاسخ)/i.test(t) && t.length < 60) {
+                            try { (btns[i].closest('button, [role="button"], a') || btns[i]).click(); } catch (e) {}
                         }
                     }
-                    var all = document.querySelectorAll('a[href*="/c/' + cid + '"], li, div');
-                    for (var j = 0; j < all.length; j++) {
-                        var blockTxt = (all[j].innerText || '').toLowerCase();
-                        if (uname && blockTxt.indexOf(uname) >= 0 && blockTxt.length < 400) {
-                            var subBtns = all[j].querySelectorAll('button, [role="button"], span, a');
-                            for (var k = 0; k < subBtns.length; k++) {
-                                var st = (subBtns[k].innerText || '').trim();
-                                if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(st)) {
-                                    (subBtns[k].closest('a, button, [role="button"]') || subBtns[k]).click();
-                                    return 'clicked_uname:' + st;
+                    return 'expanded';
+                })();
+                """.trimIndent(),
+                1800L,
+            )
+            kotlinx.coroutines.delay(900L)
+
+            // 2. Locate target comment row, scroll into center, and extract normalized heart coordinates
+            val targetCoordsJson = evalJsString(
+                wv,
+                """
+                (function(){
+                    try {
+                        var cid = ${JSONObject.quote(commentId)};
+                        var uname = ${JSONObject.quote(commentUsername.lowercase())};
+                        var row = null;
+                        var cLink = cid ? document.querySelector('a[href*="/c/' + cid + '"]') : null;
+                        if (cLink) {
+                            row = cLink.closest('li, ul, article > div, div[role="button"]') || cLink.parentElement;
+                            if (row && row.parentElement && (row.innerText || '').length < 25) {
+                                row = row.parentElement;
+                            }
+                        }
+                        if (!row && uname) {
+                            var nodes = document.querySelectorAll('li, ul, div');
+                            for (var i = 0; i < nodes.length; i++) {
+                                var txt = (nodes[i].innerText || '').toLowerCase();
+                                if (txt.indexOf(uname) >= 0 && txt.length >= 6 && txt.length < 480) {
+                                    var hasHeart = nodes[i].querySelector('svg[aria-label*="Like"], svg[aria-label*="Unlike"], svg[aria-label*="پسند"]');
+                                    if (hasHeart) {
+                                        row = nodes[i];
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        if (row && row.scrollIntoView) {
+                            row.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                        }
+                        var scope = row || document;
+                        var heart = scope.querySelector('svg[aria-label*="Like"], svg[aria-label*="Unlike"], svg[aria-label*="پسند"]');
+                        if (!heart) {
+                            var btns = scope.querySelectorAll('button, [role="button"]');
+                            for (var b = 0; b < btns.length; b++) {
+                                var al = (btns[b].getAttribute('aria-label') || '').toLowerCase();
+                                if (al.indexOf('like') >= 0 || al.indexOf('پسند') >= 0) {
+                                    heart = btns[b];
+                                    break;
+                                }
+                            }
+                        }
+                        if (!heart) return JSON.stringify({ found: false });
+                        var rect = heart.getBoundingClientRect();
+                        if (!rect || rect.width <= 0 || rect.height <= 0) return JSON.stringify({ found: false });
+                        var vw = Math.max(window.innerWidth || 1280, 1);
+                        var vh = Math.max(window.innerHeight || 900, 1);
+                        var nx = (rect.left + rect.width / 2) / vw;
+                        var ny = (rect.top + rect.height / 2) / vh;
+                        // Trigger JS hold start simultaneously
+                        var targetEl = heart.closest('button, [role="button"]') || heart;
+                        var cx = rect.left + rect.width / 2;
+                        var cy = rect.top + rect.height / 2;
+                        try {
+                            targetEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, button: 0, pressure: 0.7 }));
+                            targetEl.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: cx, clientY: cy }));
+                        } catch (e) {}
+                        window.__icHeartHoldEl = targetEl;
+                        window.__icHeartHoldCx = cx;
+                        window.__icHeartHoldCy = cy;
+                        return JSON.stringify({ found: true, nx: nx, ny: ny });
+                    } catch (err) {
+                        return JSON.stringify({ found: false });
                     }
-                    return 'not_clicked';
                 })();
-            """.trimIndent()
+                """.trimIndent(),
+                2500L,
+            ).orEmpty()
 
-            val clickRes = evalJsString(wv, clickLikesJs, 2500L).orEmpty()
-            if (clickRes.startsWith("clicked_")) {
-                kotlinx.coroutines.delay(1600L)
+            val coordObj = runCatching { JSONObject(targetCoordsJson) }.getOrNull()
+            if (coordObj?.optBoolean("found", false) == true) {
+                val nx = coordObj.optDouble("nx", 0.5).toFloat().coerceIn(0.02f, 0.98f)
+                val ny = coordObj.optDouble("ny", 0.5).toFloat().coerceIn(0.02f, 0.98f)
+                val downTime = SystemClock.uptimeMillis()
+                withContext(Dispatchers.Main) {
+                    val px = nx * wv.width.coerceAtLeast(320)
+                    val py = ny * wv.height.coerceAtLeast(480)
+                    val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
+                    wv.dispatchTouchEvent(downEvent)
+                    downEvent.recycle()
+                }
+                // Real 2.35s hold on comment heart icon as Instagram mobile/web recognizes long-press
+                kotlinx.coroutines.delay(2350L)
+                withContext(Dispatchers.Main) {
+                    val upTime = SystemClock.uptimeMillis()
+                    val px = nx * wv.width.coerceAtLeast(320)
+                    val py = ny * wv.height.coerceAtLeast(480)
+                    val upEvent = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0)
+                    wv.dispatchTouchEvent(upEvent)
+                    upEvent.recycle()
+                }
+                evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        try {
+                            var el = window.__icHeartHoldEl;
+                            var cx = window.__icHeartHoldCx || 0;
+                            var cy = window.__icHeartHoldCy || 0;
+                            if (el) {
+                                el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy }));
+                                el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: cx, clientY: cy }));
+                            }
+                        } catch (e) {}
+                        return 'released';
+                    })();
+                    """.trimIndent(),
+                    1200L,
+                )
+                kotlinx.coroutines.delay(1100L)
+            }
+
+            // 3. Check if likers modal opened from the heart hold; if not, click explicit "N likes / پسند" text link
+            val dialogAlreadyOpen = evalJsString(
+                wv,
+                "String(document.querySelectorAll('[role=\"dialog\"]').length > 0)",
+                1200L,
+            ) == "true"
+
+            if (!dialogAlreadyOpen) {
+                val clickLikesJs = """
+                    (function(){
+                        var cid = ${JSONObject.quote(commentId)};
+                        var uname = ${JSONObject.quote(commentUsername.lowercase())};
+                        var targetedLink = cid ? document.querySelector('a[href*="/c/' + cid + '"]') : null;
+                        var container = targetedLink ? (targetedLink.closest('li, ul, div[role="button"], div') || document) : document;
+                        var candidates = container.querySelectorAll('a[href*="liked_by"], button, [role="button"], span');
+                        for (var i = 0; i < candidates.length; i++) {
+                            var t = (candidates[i].innerText || '').trim();
+                            if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(t) || /^(1\s*like|1\s*پسند)$/i.test(t)) {
+                                (candidates[i].closest('a, button, [role="button"]') || candidates[i]).click();
+                                return 'clicked_targeted:' + t;
+                            }
+                        }
+                        var all = document.querySelectorAll('a[href*="/c/' + cid + '"], li, div');
+                        for (var j = 0; j < all.length; j++) {
+                            var blockTxt = (all[j].innerText || '').toLowerCase();
+                            if (uname && blockTxt.indexOf(uname) >= 0 && blockTxt.length < 400) {
+                                var subBtns = all[j].querySelectorAll('button, [role="button"], span, a');
+                                for (var k = 0; k < subBtns.length; k++) {
+                                    var st = (subBtns[k].innerText || '').trim();
+                                    if (/^\d[\d,.\s]*\s*(likes?|پسند)/i.test(st)) {
+                                        (subBtns[k].closest('a, button, [role="button"]') || subBtns[k]).click();
+                                        return 'clicked_uname:' + st;
+                                    }
+                                }
+                            }
+                        }
+                        return 'not_clicked';
+                    })();
+                """.trimIndent()
+                val clickRes = evalJsString(wv, clickLikesJs, 2500L).orEmpty()
+                if (clickRes.startsWith("clicked_")) {
+                    kotlinx.coroutines.delay(1500L)
+                }
+            }
+
+            // 4. Scroll the open [role="dialog"] up to 4 times to paginate liker lists
+            for (scrollStep in 0 until 4) {
+                val scrolled = evalJsString(
+                    wv,
+                    """
+                    (function(){
+                        var dialogs = document.querySelectorAll('[role="dialog"]');
+                        if (dialogs.length === 0) return 'no_dialog';
+                        var dlg = dialogs[dialogs.length - 1];
+                        var divs = dlg.querySelectorAll('div');
+                        var best = null;
+                        for (var i = 0; i < divs.length; i++) {
+                            if (divs[i].scrollHeight > divs[i].clientHeight + 20) {
+                                best = divs[i];
+                                break;
+                            }
+                        }
+                        if (best) {
+                            var prev = best.scrollTop;
+                            best.scrollTop = best.scrollTop + best.clientHeight * 0.85;
+                            return best.scrollTop > prev ? 'scrolled' : 'at_end';
+                        }
+                        return 'no_scroller';
+                    })();
+                    """.trimIndent(),
+                    1500L,
+                ).orEmpty()
+                if (scrolled == "no_dialog" || scrolled == "at_end") break
+                kotlinx.coroutines.delay(650L)
             }
 
             val scrapeRaw = evalJsString(

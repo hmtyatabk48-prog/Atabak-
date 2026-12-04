@@ -23,11 +23,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.ManageSearch
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,9 +65,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.domain.model.ServerConnectionConfig
+import com.example.domain.model.ServerModeChoice
+import com.example.domain.model.ServerStatusSnapshot
 import com.example.ui.theme.AmberAccent
 import com.example.ui.theme.CoralPrimary
 import com.example.ui.theme.EmeraldConnected
+import com.example.ui.theme.IndigoSecondary
 import com.example.ui.theme.PlusJakartaFontFamily
 import com.example.ui.theme.PlumDeep
 
@@ -74,6 +80,9 @@ fun ConnectScreen(
     isVerifying: Boolean,
     loginError: String?,
     openSessionDialogInitially: Boolean = false,
+    serverConfig: ServerConnectionConfig? = null,
+    serverStatus: ServerStatusSnapshot = ServerStatusSnapshot(),
+    onOpenServerMode: () -> Unit = {},
     onOpenInAppAuth: () -> Unit,
     onConnectWithSessionIdOrCookie: (rawInput: String) -> Unit,
     onClearError: () -> Unit,
@@ -164,7 +173,64 @@ fun ConnectScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(14.dp))
+
+                val isPersonalMode = serverConfig?.modeChoice == ServerModeChoice.PERSONAL_SERVER
+                val modeAccent = when {
+                    isPersonalMode && serverStatus.isTunnelActive -> EmeraldConnected
+                    isPersonalMode -> AmberAccent
+                    else -> IndigoSecondary
+                }
+                val modeLabel = when {
+                    isPersonalMode && serverStatus.isTunnelActive ->
+                        "سرور شخصی متصل (${serverStatus.remoteIpCountry.ifBlank { serverConfig?.sshHost.orEmpty() }})"
+                    isPersonalMode && serverStatus.isConnecting ->
+                        "در حال اتصال به سرور شخصی…"
+                    isPersonalMode ->
+                        "نسخه سرور شخصی (${serverConfig?.sshHost.orEmpty()})"
+                    else ->
+                        "نسخه بدون سرور شخصی (اتصال مستقیم گوشی)"
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = modeAccent.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = if (isPersonalMode) Icons.Rounded.Dns else Icons.Rounded.PhoneAndroid,
+                                contentDescription = null,
+                                tint = modeAccent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = modeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = modeAccent,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenServerMode,
+                            modifier = Modifier.testTag("connect_switch_server_mode_button"),
+                        ) {
+                            Text("تغییر حالت")
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Text(
                     text = "اتصال سریع به حساب اینستاگرام",

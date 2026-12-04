@@ -138,4 +138,17 @@ class InstagramUrlParserTest {
         val mediaId = InstagramUrlParser.shortcodeToMediaId(shortcode)?.toString().orEmpty()
         assertEquals(shortcode, InstagramUrlParser.mediaIdToShortcode("${mediaId}_12345678"))
     }
+
+    @Test
+    fun extractPostUrlsFromText_handlesMultilineCommasDuplicatesAndShareLinks() {
+        val multi = """
+            https://www.instagram.com/p/DdURPsZsMYj/
+            https://www.instagram.com/p/DdURPsZsMYj/?utm_source=ig
+            https://instagram.com/reel/C8xYzAb1234/
+            https://www.instagram.com/share/reel/AbCdEf98765/
+        """.trimIndent()
+        val found = InstagramUrlParser.extractPostUrlsFromText(multi)
+        assertEquals(3, found.size)
+        assertEquals(listOf("DdURPsZsMYj", "C8xYzAb1234", "AbCdEf98765"), found.map { it.shortcode })
+    }
 }

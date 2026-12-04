@@ -25,6 +25,7 @@ import com.example.domain.model.RssRefreshConfig
 import com.example.domain.model.TelegramConfig
 import com.example.util.AppLogger
 import com.example.util.AppNotifier
+import com.example.util.DmAutomationSync
 import com.example.util.DmBaselineTracker
 import com.example.util.InstagramProfileTextParser
 import com.example.util.InstagramUrlParser
@@ -48,6 +49,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.random.Random
@@ -385,96 +387,110 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _dmUiState.update { it.copy(isPairing = true, error = null) }
             val account = requireActiveAccount()
-            var basePartner = partner
-            val now = System.currentTimeMillis()
+            var dmNote = ""
 
-            // Snapshot pre-approval thread posts so historical posts are NEVER enqueued
-            if (account != null) {
-                val preScan = runCatching {
-                    extendedApi.scanDmInbox(account, listOf(partner))
-                }.getOrNull()
-                if (preScan != null) {
-                    val partnerUsernameLower = partner.username.lowercase()
-                    val matchedTid = preScan.threadUsersByThreadId.entries
-                        .firstOrNull { (_, ids) -> partner.userId.isNotBlank() && partner.userId in ids }
-                        ?.key
-                        ?: preScan.threadUsernamesByThreadId.entries
-                            .firstOrNull { (_, names) -> partnerUsernameLower in names }
+            DmAutomationSync.scanAndVerifyMutex.withLock {
+                val latestFromDb = automationRepo.getAllDmPartners()
+                    .firstOrNull { it.userId == partner.userId } ?: partner
+                var basePartner = latestFromDb
+                val now = System.currentTimeMillis()
+
+                // Snapshot ALL pre-approval thread posts (forcing WebView snapshot so E2EE/XMA threads are captured too)
+                if (account != null) {
+                    val preScan = runCatching {
+                        extendedApi.scanDmInbox(account, listOf(latestFromDb), forceWebScan = true)
+                    }.getOrNull()
+                    if (preScan != null) {
+                        val partnerUsernameLower = latestFromDb.username.lowercase()
+                        val matchedTid = preScan.threadUsersByThreadId.entries
+                            .firstOrNull { (_, ids) -> latestFromDb.userId.isNotBlank() && latestFromDb.userId in ids }
                             ?.key
-                        ?: partner.threadId
+                            ?: preScan.threadUsernamesByThreadId.entries
+                                .firstOrNull { (_, names) -> partnerUsernameLower in names }
+                                ?.key
+                            ?: latestFromDb.threadId
 
-                    if (matchedTid.isNotBlank() &&
-                        (!matchedTid.startsWith("web_") || basePartner.threadId.isBlank())
-                    ) {
-                        basePartner = basePartner.copy(threadId = matchedTid)
-                    }
-                    val existingPosts = preScan.sharedPosts.filter { belongsToPartner(it, basePartner) }
-                    val scannedThread = matchedTid.isNotBlank() && (
-                        matchedTid in preScan.threadMessagesByThreadId ||
-                            matchedTid in preScan.threadUsersByThreadId ||
-                            matchedTid in preScan.threadUsernamesByThreadId ||
-                            existingPosts.isNotEmpty()
+                        if (matchedTid.isNotBlank() &&
+                            (!matchedTid.startsWith("web_") || basePartner.threadId.isBlank())
+                        ) {
+                            basePartner = basePartner.copy(threadId = matchedTid)
+                        }
+                        val existingPosts = preScan.sharedPosts.filter { belongsToPartner(it, basePartner) }
+                        val scannedThread = matchedTid.isNotBlank() && (
+                            matchedTid in preScan.threadMessagesByThreadId ||
+                                matchedTid in preScan.threadUsersByThreadId ||
+                                matchedTid in preScan.threadUsernamesByThreadId ||
+                                existingPosts.isNotEmpty()
+                            )
+                        basePartner = DmBaselineTracker.captureBaseline(
+                            partner = basePartner,
+                            currentThreadPosts = existingPosts,
+                            scanSucceededForThread = scannedThread,
+                            verifiedAtMillis = now,
+                            webScanAttemptedForThread = true,
                         )
-                    basePartner = DmBaselineTracker.captureBaseline(
-                        partner = basePartner,
-                        currentThreadPosts = existingPosts,
-                        scanSucceededForThread = scannedThread,
-                        verifiedAtMillis = now,
-                    )
+                    } else {
+                        basePartner = basePartner.copy(
+                            isVerified = true,
+                            verifiedAtMillis = if (basePartner.verifiedAtMillis > 0L) basePartner.verifiedAtMillis else now,
+                        )
+                    }
                 } else {
                     basePartner = basePartner.copy(
                         isVerified = true,
                         verifiedAtMillis = if (basePartner.verifiedAtMillis > 0L) basePartner.verifiedAtMillis else now,
                     )
                 }
-            } else {
-                basePartner = basePartner.copy(
-                    isVerified = true,
-                    verifiedAtMillis = if (basePartner.verifiedAtMillis > 0L) basePartner.verifiedAtMillis else now,
-                )
-            }
 
-            automationRepo.upsertDmPartner(basePartner)
-            DmQueueMonitorScheduler.schedulePeriodic(getApplication())
-            ensureInAppDmPollingRunning()
+                automationRepo.upsertDmPartner(basePartner)
+                DmQueueMonitorScheduler.schedulePeriodic(getApplication())
+                ensureInAppDmPollingRunning()
 
-            var dmNote = ""
-            if (account != null) {
-                val sendRes = sendApprovalConfirmationDm(basePartner, account)
-                val updatedTid = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
-                    ?: basePartner.threadId
-                val updatedPartner = basePartner.copy(
-                    threadId = updatedTid,
-                    welcomeDmSent = sendRes.sent,
-                    dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
-                )
-                automationRepo.upsertDmPartner(updatedPartner)
-                if (sendRes.sent) {
-                    dmNote = " و پیام «صفحه شما تأیید شد» به دایرکت ارسال گردید"
-                    _dmUiState.update {
-                        it.copy(
-                            isPairing = false,
-                            statusBanner = "اتصال @${partner.username} تأیید شد$dmNote. از این به بعد هر پستی بفرستد استخراج می‌شود.",
-                            error = null,
+                if (account != null) {
+                    if (basePartner.welcomeDmSent) {
+                        dmNote = " (پیام خوش‌آمدگویی قبلاً ارسال شده بود)"
+                        _dmUiState.update {
+                            it.copy(
+                                isPairing = false,
+                                statusBanner = "اتصال @${partner.username} تأیید شد$dmNote.",
+                                error = null,
+                            )
+                        }
+                    } else {
+                        val sendRes = sendApprovalConfirmationDm(basePartner, account)
+                        val updatedTid = sendRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                            ?: basePartner.threadId
+                        val updatedPartner = basePartner.copy(
+                            threadId = updatedTid,
+                            welcomeDmSent = sendRes.sent,
+                            dmDeliveryError = if (sendRes.sent) "" else sendRes.noteFa,
                         )
+                        automationRepo.upsertDmPartner(updatedPartner)
+                        if (sendRes.sent) {
+                            dmNote = " و پیام «صفحه شما تأیید شد» به دایرکت ارسال گردید"
+                            _dmUiState.update {
+                                it.copy(
+                                    isPairing = false,
+                                    statusBanner = "اتصال @${partner.username} تأیید شد$dmNote. از این به بعد هر پستی بفرستد استخراج می‌شود.",
+                                    error = null,
+                                )
+                            }
+                        } else {
+                            dmNote = " (ارسال پیام خوش‌آمدگویی با خطا مواجه شد؛ از دکمه ارسال مجدد استفاده کنید)"
+                            _dmUiState.update {
+                                it.copy(
+                                    isPairing = false,
+                                    statusBanner = "اتصال @${partner.username} تأیید شد (پست‌های قبلی نادیده گرفته شدند).",
+                                    error = "پیام تأیید/خوش‌آمدگویی ارسال نشد: ${sendRes.noteFa}",
+                                )
+                            }
+                        }
                     }
                 } else {
-                    dmNote = " (ارسال پیام خوش‌آمدگویی با خطا مواجه شد؛ از دکمه ارسال مجدد استفاده کنید)"
-                    _dmUiState.update {
-                        it.copy(
-                            isPairing = false,
-                            statusBanner = "اتصال @${partner.username} تأیید شد (پست‌های قبلی نادیده گرفته شدند).",
-                            error = "پیام تأیید/خوش‌آمدگویی ارسال نشد: ${sendRes.noteFa}",
-                        )
-                    }
+                    _dmUiState.update { it.copy(isPairing = false) }
                 }
-            } else {
-                _dmUiState.update { it.copy(isPairing = false) }
             }
             _events.emit(AutomationUiEvent.ShowMessage("اتصال @${partner.username} تأیید شد$dmNote"))
-            if (account != null) {
-                performDmInboxScan(account = account, autoStartQueue = true, silent = true)
-            }
         }
     }
 
@@ -590,144 +606,153 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
             _dmUiState.update { it.copy(isScanningInbox = true, error = null) }
         }
         try {
-            val partners = automationRepo.getAllDmPartners()
-            if (partners.isEmpty()) {
-                if (!silent) {
-                    _dmUiState.update {
-                        it.copy(isScanningInbox = false, error = "ابتدا حداقل یک پیج در لیست ارسال‌کنندگان اضافه کنید.")
-                    }
-                }
-                return
-            }
-
-            val inbox = extendedApi.scanDmInbox(account, partners)
-            if (inbox.latestOverallMessage.isNotBlank()) {
-                automationRepo.saveLatestDmMessage(inbox.latestOverallMessage)
-            }
-
             var verifiedNow = 0
-            val updatedPartners = partners.map { partner ->
-                var nextPartner = partner
-                val partnerUsernameLower = partner.username.lowercase()
-                val matchingThreadId = inbox.threadUsersByThreadId.entries
-                    .firstOrNull { (_, userIds) -> partner.userId.isNotBlank() && partner.userId in userIds }
-                    ?.key
-                    ?: inbox.threadUsernamesByThreadId.entries
-                        .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
-                        ?.key
-                    ?: partner.threadId
-
-                if (matchingThreadId.isNotBlank() &&
-                    (!matchingThreadId.startsWith("web_") || nextPartner.threadId.isBlank()) &&
-                    nextPartner.threadId != matchingThreadId
-                ) {
-                    nextPartner = nextPartner.copy(threadId = matchingThreadId)
-                }
-                val latestThreadPair = inbox.threadLatestMessageByThreadId[matchingThreadId]
-                if (latestThreadPair != null && latestThreadPair.first.isNotBlank()) {
-                    nextPartner = nextPartner.copy(
-                        lastMessageText = latestThreadPair.first,
-                        lastMessageAtMillis = latestThreadPair.second.takeIf { it > 0L } ?: System.currentTimeMillis(),
-                    )
-                }
-
-                if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
-                    val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
-                    val codeDigits = partner.pairingCode.substringAfter("IC-", "")
-                    val codeMatched = msgs.any { msg ->
-                        msg.contains(partner.pairingCode, ignoreCase = true) ||
-                            (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
-                    }
-                    if (codeMatched) {
-                        val existingPosts = inbox.sharedPosts.filter { belongsToPartner(it, nextPartner) }
-                        val threadScanned = matchingThreadId in inbox.threadMessagesByThreadId ||
-                            matchingThreadId in inbox.threadUsersByThreadId ||
-                            matchingThreadId in inbox.threadUsernamesByThreadId ||
-                            existingPosts.isNotEmpty()
-                        nextPartner = DmBaselineTracker.captureBaseline(
-                            partner = nextPartner,
-                            currentThreadPosts = existingPosts,
-                            scanSucceededForThread = threadScanned,
-                            verifiedAtMillis = System.currentTimeMillis(),
-                        )
-                        verifiedNow++
-                        val approvalRes = sendApprovalConfirmationDm(nextPartner, account)
-                        val cleanTid = approvalRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
-                        nextPartner = nextPartner.copy(
-                            threadId = cleanTid ?: nextPartner.threadId,
-                            welcomeDmSent = approvalRes.sent,
-                            dmDeliveryError = if (approvalRes.sent) "" else approvalRes.noteFa,
-                        )
-                        AppNotifier.notifyPartnerAutoVerified(
-                            context = getApplication(),
-                            username = nextPartner.username,
-                            lastMessage = nextPartner.lastMessageText,
-                        )
-                    }
-                }
-                if (nextPartner != partner) {
-                    automationRepo.upsertDmPartner(nextPartner)
-                }
-                nextPartner
-            }
-
-            val extractionType = _dmUiState.value.selectedExtractionType
             var enqueued = 0
-            updatedPartners.filter { it.isVerified }.forEach { partner ->
-                val partnerPosts = inbox.sharedPosts.filter { belongsToPartner(it, partner) }
-                val threadScanned = partner.threadId.isNotBlank() && (
-                    partner.threadId in inbox.threadMessagesByThreadId ||
-                        partner.threadId in inbox.threadUsersByThreadId ||
-                        partner.threadId in inbox.threadUsernamesByThreadId ||
-                        partnerPosts.isNotEmpty()
-                    )
-                val delta = DmBaselineTracker.extractNewPostsForVerifiedPartner(
-                    partner = partner,
-                    currentThreadPosts = partnerPosts,
-                    scanSucceededForThread = threadScanned,
-                )
-                if (delta.updatedPartner != partner) {
-                    automationRepo.upsertDmPartner(delta.updatedPartner)
+            var updatedPartnersSnapshot: List<PairedDmPartner> = emptyList()
+            var latestOverallDisplay = ""
+
+            DmAutomationSync.scanAndVerifyMutex.withLock {
+                val partners = automationRepo.getAllDmPartners()
+                if (partners.isEmpty()) {
+                    if (!silent) {
+                        _dmUiState.update {
+                            it.copy(isScanningInbox = false, error = "ابتدا حداقل یک پیج در لیست ارسال‌کنندگان اضافه کنید.")
+                        }
+                    }
+                    return
                 }
-                delta.newPostsToEnqueue.forEach { msg ->
-                    val tid = msg.threadId.ifBlank { partner.threadId }
-                    val inserted = automationRepo.enqueuePostIgnoreDuplicate(
-                        ExtractionQueueItem(
-                            queueId = UUID.randomUUID().toString(),
-                            postUrl = msg.parsedUrl.canonicalPostUrl,
-                            postType = msg.parsedUrl.postType,
-                            shortcode = msg.parsedUrl.shortcode,
-                            sourceUsername = partner.username,
-                            dmItemId = msg.dmItemId,
-                            extractionType = extractionType,
-                            status = QueueItemStatus.PENDING,
-                            resultBatchId = null,
-                            errorMessage = null,
-                            createdAtMillis = System.currentTimeMillis(),
-                            completedAtMillis = null,
-                            sourceThreadId = tid,
-                            dmReplySent = false,
-                        ),
-                    )
-                    if (inserted) {
-                        enqueued++
-                        AppNotifier.notifyDmPostEnqueued(
-                            context = getApplication(),
-                            username = partner.username,
-                            shortcode = msg.parsedUrl.shortcode,
+
+                val inbox = extendedApi.scanDmInbox(account, partners)
+                if (inbox.latestOverallMessage.isNotBlank()) {
+                    automationRepo.saveLatestDmMessage(inbox.latestOverallMessage)
+                }
+
+                val updatedPartners = partners.map { partner ->
+                    var nextPartner = partner
+                    val partnerUsernameLower = partner.username.lowercase()
+                    val matchingThreadId = inbox.threadUsersByThreadId.entries
+                        .firstOrNull { (_, userIds) -> partner.userId.isNotBlank() && partner.userId in userIds }
+                        ?.key
+                        ?: inbox.threadUsernamesByThreadId.entries
+                            .firstOrNull { (_, usernames) -> partnerUsernameLower in usernames }
+                            ?.key
+                        ?: partner.threadId
+
+                    if (matchingThreadId.isNotBlank() &&
+                        (!matchingThreadId.startsWith("web_") || nextPartner.threadId.isBlank()) &&
+                        nextPartner.threadId != matchingThreadId
+                    ) {
+                        nextPartner = nextPartner.copy(threadId = matchingThreadId)
+                    }
+                    val latestThreadPair = inbox.threadLatestMessageByThreadId[matchingThreadId]
+                    if (latestThreadPair != null && latestThreadPair.first.isNotBlank()) {
+                        nextPartner = nextPartner.copy(
+                            lastMessageText = latestThreadPair.first,
+                            lastMessageAtMillis = latestThreadPair.second.takeIf { it > 0L } ?: System.currentTimeMillis(),
                         )
                     }
-                }
-            }
 
-            val latestOverallDisplay = inbox.latestOverallMessage
-                .ifBlank { updatedPartners.firstOrNull { it.lastMessageText.isNotBlank() }?.lastMessageText.orEmpty() }
+                    if (!nextPartner.isVerified && matchingThreadId.isNotBlank()) {
+                        val msgs = inbox.threadMessagesByThreadId[matchingThreadId].orEmpty()
+                        val codeDigits = partner.pairingCode.substringAfter("IC-", "")
+                        val codeMatched = msgs.any { msg ->
+                            msg.contains(partner.pairingCode, ignoreCase = true) ||
+                                (codeDigits.length >= 4 && Regex("\\b${Regex.escape(codeDigits)}\\b").containsMatchIn(msg))
+                        }
+                        if (codeMatched) {
+                            val existingPosts = inbox.sharedPosts.filter { belongsToPartner(it, nextPartner) }
+                            val threadScanned = matchingThreadId in inbox.threadMessagesByThreadId ||
+                                matchingThreadId in inbox.threadUsersByThreadId ||
+                                matchingThreadId in inbox.threadUsernamesByThreadId ||
+                                existingPosts.isNotEmpty()
+                            nextPartner = DmBaselineTracker.captureBaseline(
+                                partner = nextPartner,
+                                currentThreadPosts = existingPosts,
+                                scanSucceededForThread = threadScanned,
+                                verifiedAtMillis = System.currentTimeMillis(),
+                                webScanAttemptedForThread = matchingThreadId in inbox.threadMessagesByThreadId,
+                            )
+                            verifiedNow++
+                            if (!nextPartner.welcomeDmSent) {
+                                val approvalRes = sendApprovalConfirmationDm(nextPartner, account)
+                                val cleanTid = approvalRes.threadId.takeIf { it.isNotBlank() && !it.startsWith("web_") }
+                                nextPartner = nextPartner.copy(
+                                    threadId = cleanTid ?: nextPartner.threadId,
+                                    welcomeDmSent = approvalRes.sent,
+                                    dmDeliveryError = if (approvalRes.sent) "" else approvalRes.noteFa,
+                                )
+                            }
+                            AppNotifier.notifyPartnerAutoVerified(
+                                context = getApplication(),
+                                username = nextPartner.username,
+                                lastMessage = nextPartner.lastMessageText,
+                            )
+                        }
+                    }
+                    if (nextPartner != partner) {
+                        automationRepo.upsertDmPartner(nextPartner)
+                    }
+                    nextPartner
+                }
+
+                val extractionType = _dmUiState.value.selectedExtractionType
+                updatedPartners.filter { it.isVerified }.forEach { partner ->
+                    val partnerPosts = inbox.sharedPosts.filter { belongsToPartner(it, partner) }
+                    val threadScanned = partner.threadId.isNotBlank() && (
+                        partner.threadId in inbox.threadMessagesByThreadId ||
+                            partner.threadId in inbox.threadUsersByThreadId ||
+                            partner.threadId in inbox.threadUsernamesByThreadId ||
+                            partnerPosts.isNotEmpty()
+                        )
+                    val delta = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+                        partner = partner,
+                        currentThreadPosts = partnerPosts,
+                        scanSucceededForThread = threadScanned,
+                    )
+                    if (delta.updatedPartner != partner) {
+                        automationRepo.upsertDmPartner(delta.updatedPartner)
+                    }
+                    delta.newPostsToEnqueue.forEach { msg ->
+                        val tid = msg.threadId.ifBlank { partner.threadId }
+                        val inserted = automationRepo.enqueuePostIgnoreDuplicate(
+                            ExtractionQueueItem(
+                                queueId = UUID.randomUUID().toString(),
+                                postUrl = msg.parsedUrl.canonicalPostUrl,
+                                postType = msg.parsedUrl.postType,
+                                shortcode = msg.parsedUrl.shortcode,
+                                sourceUsername = partner.username,
+                                dmItemId = msg.dmItemId,
+                                extractionType = extractionType,
+                                status = QueueItemStatus.PENDING,
+                                resultBatchId = null,
+                                errorMessage = null,
+                                createdAtMillis = System.currentTimeMillis(),
+                                completedAtMillis = null,
+                                sourceThreadId = tid,
+                                dmReplySent = false,
+                            ),
+                        )
+                        if (inserted) {
+                            enqueued++
+                            AppNotifier.notifyDmPostEnqueued(
+                                context = getApplication(),
+                                username = partner.username,
+                                shortcode = msg.parsedUrl.shortcode,
+                            )
+                        }
+                    }
+                }
+
+                updatedPartnersSnapshot = updatedPartners
+                latestOverallDisplay = inbox.latestOverallMessage
+                    .ifBlank { updatedPartners.firstOrNull { it.lastMessageText.isNotBlank() }?.lastMessageText.orEmpty() }
+            }
 
             val banner = buildString {
                 append("بررسی دایرکت انجام شد: $enqueued پست جدید به صف اضافه شد")
                 if (verifiedNow > 0) append(" • $verifiedNow حساب با کد تأیید فعال شد و پیام تأیید ارسال گردید")
                 if (enqueued == 0 && verifiedNow == 0) {
-                    val unverifiedCount = updatedPartners.count { !it.isVerified }
+                    val unverifiedCount = updatedPartnersSnapshot.count { !it.isVerified }
                     if (unverifiedCount > 0) {
                         append(" • اگر کد را در پیوی فرستاده‌اید، دکمه «تأیید اتصال» روی کارت پیج را بزنید.")
                     }

@@ -167,6 +167,19 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
             .firstNotNullOfOrNull { deserializePostMetadata(it.postMetadataJson) }
     }
 
+    suspend fun findSavedRecordsByShortcode(shortcode: String): List<ExtractedRecord> {
+        val batches = dao.getBatchesByShortcode(shortcode)
+        if (batches.isEmpty()) return emptyList()
+        val deduped = LinkedHashMap<String, ExtractedRecord>()
+        batches.forEach { batch ->
+            dao.getRecordsForBatch(batch.batchId).forEach { entity ->
+                val domain = entity.toDomain()
+                deduped.putIfAbsent(domain.uniqueKey, domain)
+            }
+        }
+        return deduped.values.toList()
+    }
+
     suspend fun findAllUserActivity(
         userId: String,
         username: String,
@@ -181,6 +194,12 @@ class ExtractionHistoryRepository(private val dao: ExtractionDao) {
                 record = row.record.toDomain(),
             )
         }
+    }
+
+    suspend fun findBestUsernameForUserId(userId: String): String? {
+        val clean = userId.trim()
+        if (clean.isBlank()) return null
+        return dao.findBestUsernameForUserId(clean)?.takeIf { it.isNotBlank() }
     }
 
     suspend fun getRecentSavedBatches(limit: Int = 40): List<ExtractionBatch> {

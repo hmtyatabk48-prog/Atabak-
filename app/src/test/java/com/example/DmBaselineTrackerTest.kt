@@ -141,4 +141,52 @@ class DmBaselineTrackerTest {
         assertEquals(2 * 3600_000L, hrs.intervalMillis())
         assertEquals("هر 2 ساعت", hrs.formatFa())
     }
+
+    @Test
+    fun preApprovalTaggedItemsAndUninitializedWebDomNeverDumpOldPosts() {
+        // Case 1: Partner verified before web scan ran (webInitialized == false, initialized == true)
+        val alreadyVerifiedWithoutWeb = DmBaselineTracker.captureBaseline(
+            partner = basePartner(),
+            currentThreadPosts = emptyList(),
+            scanSucceededForThread = true,
+            verifiedAtMillis = 1_700_000_200_000L,
+            webScanAttemptedForThread = false,
+        )
+        // First time WebView scans without explicit anchor, old posts are captured as baseline and NOT queued
+        val firstWebSighting = listOf(
+            fakePost("OLD_WEB_1", "webdm_th_1_pos0_OLD_WEB_1"),
+            fakePost("OLD_WEB_2", "webdm_th_1_pos1_OLD_WEB_2"),
+        )
+        val scan1 = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = alreadyVerifiedWithoutWeb,
+            currentThreadPosts = firstWebSighting,
+            scanSucceededForThread = true,
+        )
+        assertTrue(scan1.newPostsToEnqueue.isEmpty())
+
+        // Case 2: Explicit pre-approval anchor split (webdm_pre_* before approval bubble, webdm_* after)
+        val scanWithSplit = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = alreadyVerifiedWithoutWeb,
+            currentThreadPosts = listOf(
+                fakePost("PRE_1", "webdm_pre_th_1_pos0_PRE_1"),
+                fakePost("PRE_2", "webdm_pre_th_1_pos1_PRE_2"),
+                fakePost("POST_NEW_1", "webdm_th_1_pos2_POST_NEW_1"),
+            ),
+            scanSucceededForThread = true,
+        )
+        assertEquals(1, scanWithSplit.newPostsToEnqueue.size)
+        assertEquals("POST_NEW_1", scanWithSplit.newPostsToEnqueue[0].parsedUrl.shortcode)
+
+        // Subsequent scan with same posts yields 0 new items
+        val repeatScan = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = scanWithSplit.updatedPartner,
+            currentThreadPosts = listOf(
+                fakePost("PRE_1", "webdm_pre_th_1_pos0_PRE_1"),
+                fakePost("PRE_2", "webdm_pre_th_1_pos1_PRE_2"),
+                fakePost("POST_NEW_1", "webdm_th_1_pos2_POST_NEW_1"),
+            ),
+            scanSucceededForThread = true,
+        )
+        assertTrue(repeatScan.newPostsToEnqueue.isEmpty())
+    }
 }

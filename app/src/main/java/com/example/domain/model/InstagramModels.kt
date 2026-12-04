@@ -315,3 +315,36 @@ data class ActivityGatherReport(
     val scannedPostsCount: Int,
     val items: List<ActivityGatherItem>,
 )
+
+enum class BulkPostScanStatus(val labelFa: String) {
+    PENDING("در انتظار"),
+    SCANNING("در حال بررسی"),
+    MATCHED("یافت شد"),
+    NOT_FOUND("یافت نشد"),
+    ERROR("خطا"),
+}
+
+data class BulkPostCommentMatch(
+    val uniqueKey: String,
+    val isReply: Boolean,
+    val isPostLike: Boolean = false,
+    val commentId: String,
+    val parentCommentId: String? = null,
+    val username: String,
+    val userId: String,
+    val text: String,
+    val createdAtUtc: Long,
+    val likeCount: Int,
+    val referenceUrl: String,
+)
+
+data class BulkPostScanItemResult(
+    val postUrl: String,
+    val shortcode: String,
+    val postType: String,
+    val status: BulkPostScanStatus = BulkPostScanStatus.PENDING,
+    val postOwnerUsername: String = "",
+    val scannedCommentCount: Int = 0,
+    val matches: List<BulkPostCommentMatch> = emptyList(),
+    val errorMessage: String = "",
+)

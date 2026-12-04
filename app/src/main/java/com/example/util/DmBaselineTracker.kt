@@ -7,6 +7,7 @@ import org.json.JSONObject
 
 data class DmBaselineState(
     val initialized: Boolean = false,
+    val webInitialized: Boolean = false,
     val sequence: Long = 0L,
     val seenRestIds: List<String> = emptyList(),
     val webDomTail: List<String> = emptyList(),
@@ -19,9 +20,13 @@ data class DmDeltaResult(
 
 object DmBaselineTracker {
 
-    private const val MAX_REST_IDS = 80
-    private const val MAX_DOM_TAIL = 25
+    private const val MAX_REST_IDS = 120
+    private const val MAX_DOM_TAIL = 30
     private const val VERIFY_TIME_GRACE_MILLIS = 15_000L
+
+    fun isPreApprovalTaggedItem(dmItemId: String): Boolean {
+        return dmItemId.startsWith("webdm_pre_")
+    }
 
     fun parse(raw: String): DmBaselineState {
         if (raw.isBlank()) return DmBaselineState()
@@ -29,8 +34,17 @@ object DmBaselineTracker {
             val obj = JSONObject(raw)
             val restArr = obj.optJSONArray("rest") ?: JSONArray()
             val tailArr = obj.optJSONArray("tail") ?: JSONArray()
+            val initFlag = obj.optBoolean("init", false)
+            val tailList = buildList {
+                for (i in 0 until tailArr.length()) {
+                    val v = tailArr.optString(i)
+                    if (v.isNotBlank()) add(v)
+                }
+            }
             DmBaselineState(
-                initialized = obj.optBoolean("init", false),
+                initialized = initFlag,
+                // Backwards compatibility: if older saved state already had webDomTail entries, webInitialized = true
+                webInitialized = obj.optBoolean("winit", tailList.isNotEmpty() || initFlag),
                 sequence = obj.optLong("seq", 0L),
                 seenRestIds = buildList {
                     for (i in 0 until restArr.length()) {
@@ -38,12 +52,7 @@ object DmBaselineTracker {
                         if (v.isNotBlank()) add(v)
                     }
                 },
-                webDomTail = buildList {
-                    for (i in 0 until tailArr.length()) {
-                        val v = tailArr.optString(i)
-                        if (v.isNotBlank()) add(v)
-                    }
-                },
+                webDomTail = tailList,
             )
         }.getOrDefault(DmBaselineState())
     }
@@ -51,6 +60,7 @@ object DmBaselineTracker {
     fun serialize(state: DmBaselineState): String {
         return JSONObject().apply {
             put("init", state.initialized)
+            put("winit", state.webInitialized)
             put("seq", state.sequence)
             put("rest", JSONArray(state.seenRestIds.takeLast(MAX_REST_IDS)))
             put("tail", JSONArray(state.webDomTail.takeLast(MAX_DOM_TAIL)))
@@ -59,13 +69,14 @@ object DmBaselineTracker {
 
     /**
      * Snapshots all shared posts currently visible in a partner's DM thread at verification time
-     * so pre-approval historical posts are never enqueued afterwards.
+     * so pre-approval historical posts are NEVER enqueued afterwards.
      */
     fun captureBaseline(
         partner: PairedDmPartner,
         currentThreadPosts: List<DmSharedPostMessage>,
         scanSucceededForThread: Boolean,
         verifiedAtMillis: Long,
+        webScanAttemptedForThread: Boolean = false,
     ): PairedDmPartner {
         val existing = parse(partner.baselinePostKeys)
         val restIds = LinkedHashSet<String>(existing.seenRestIds)
@@ -80,6 +91,7 @@ object DmBaselineTracker {
             }
         }
 
+        val sawWebStream = domStream.isNotEmpty() || gqlStream.isNotEmpty() || webScanAttemptedForThread
         val activeTail = when {
             domStream.isNotEmpty() -> domStream.takeLast(MAX_DOM_TAIL)
             gqlStream.isNotEmpty() -> gqlStream.takeLast(MAX_DOM_TAIL)
@@ -88,6 +100,7 @@ object DmBaselineTracker {
 
         val nextState = DmBaselineState(
             initialized = existing.initialized || scanSucceededForThread || currentThreadPosts.isNotEmpty(),
+            webInitialized = existing.webInitialized || sawWebStream,
             sequence = existing.sequence,
             seenRestIds = restIds.toList().takeLast(MAX_REST_IDS),
             webDomTail = activeTail,
@@ -116,24 +129,27 @@ object DmBaselineTracker {
         val nextRest = LinkedHashSet<String>(state.seenRestIds)
         var nextSeq = state.sequence
         var nextInit = state.initialized
+        var nextWebInit = state.webInitialized
         var nextTail = state.webDomTail
 
         val toEnqueue = mutableListOf<DmSharedPostMessage>()
 
         val restMsgs = mutableListOf<DmSharedPostMessage>()
-        val webDomMsgs = mutableListOf<DmSharedPostMessage>()
+        val webDomPreMsgs = mutableListOf<DmSharedPostMessage>()
+        val webDomPostMsgs = mutableListOf<DmSharedPostMessage>()
         val webGqlMsgs = mutableListOf<DmSharedPostMessage>()
 
         currentThreadPosts.forEach { msg ->
             when {
-                msg.dmItemId.startsWith("webdm_") -> webDomMsgs.add(msg)
+                isPreApprovalTaggedItem(msg.dmItemId) -> webDomPreMsgs.add(msg)
+                msg.dmItemId.startsWith("webdm_") -> webDomPostMsgs.add(msg)
                 msg.dmItemId.startsWith("webgql_") -> webGqlMsgs.add(msg)
                 msg.dmItemId.isNotBlank() -> restMsgs.add(msg)
             }
         }
 
         // 1. REST messages carry genuine server item_id and timestampMicros
-        for (msg in restMsgs) {
+        for (msg in restMsgs.sortedBy { it.timestampMicros }) {
             val isAlreadySeen = msg.dmItemId in nextRest
             nextRest.add(msg.dmItemId)
             if (isAlreadySeen) continue
@@ -147,19 +163,57 @@ object DmBaselineTracker {
                 // Historical pre-approval DM post: absorb into seen IDs without enqueuing
                 continue
             }
+            if (!nextInit && effectiveVerifiedAt == 0L) {
+                continue
+            }
             toEnqueue.add(msg)
         }
+        if (restMsgs.isNotEmpty() || scanSucceededForThread) {
+            nextInit = true
+        }
 
-        // 2. WebView DOM / GraphQL messages use chronological order alignment
-        val activeWebMsgs = if (webDomMsgs.isNotEmpty()) webDomMsgs else webGqlMsgs
-        if (activeWebMsgs.isNotEmpty()) {
-            val currentCodes = activeWebMsgs.map { it.parsedUrl.shortcode }
-            if (!nextInit) {
-                // Baseline was not captured yet when verified; lock current visible history as baseline
-                nextInit = true
+        // 2. WebView DOM / GraphQL messages
+        // Pre-approval items detected chronologically before the approval/code bubble are ALWAYS absorbed as baseline.
+        if (webDomPreMsgs.isNotEmpty() || webDomPostMsgs.isNotEmpty()) {
+            val allDomCodes = (webDomPreMsgs + webDomPostMsgs).map { it.parsedUrl.shortcode }
+            val hasExplicitApprovalSplit = webDomPreMsgs.isNotEmpty()
+            if (!nextWebInit && !hasExplicitApprovalSplit) {
+                // First time WebView ever sees this thread's DOM without an explicit pre/post split anchor:
+                // snapshot all currently visible history as baseline so old posts are NEVER dumped.
+                nextWebInit = true
+                nextTail = allDomCodes.takeLast(MAX_DOM_TAIL)
+            } else {
+                val eligibleTail = if (hasExplicitApprovalSplit && nextTail.isEmpty()) {
+                    webDomPreMsgs.map { it.parsedUrl.shortcode }.takeLast(MAX_DOM_TAIL)
+                } else {
+                    nextTail
+                }
+                val sourceForDiff = if (hasExplicitApprovalSplit) {
+                    webDomPreMsgs + webDomPostMsgs
+                } else {
+                    webDomPostMsgs
+                }
+                val newItems = diffStreamAfterTail(eligibleTail, sourceForDiff) { it.parsedUrl.shortcode }
+                    .filter { !isPreApprovalTaggedItem(it.dmItemId) }
+                newItems.forEach { msg ->
+                    nextSeq += 1L
+                    val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
+                    toEnqueue.add(
+                        msg.copy(
+                            dmItemId = "webdm_${tid}_seq${nextSeq}_${msg.parsedUrl.shortcode}",
+                        ),
+                    )
+                }
+                nextWebInit = true
+                nextTail = allDomCodes.takeLast(MAX_DOM_TAIL)
+            }
+        } else if (webGqlMsgs.isNotEmpty()) {
+            val currentCodes = webGqlMsgs.map { it.parsedUrl.shortcode }
+            if (!nextWebInit) {
+                nextWebInit = true
                 nextTail = currentCodes.takeLast(MAX_DOM_TAIL)
             } else {
-                val newItems = diffStreamAfterTail(nextTail, activeWebMsgs) { it.parsedUrl.shortcode }
+                val newItems = diffStreamAfterTail(nextTail, webGqlMsgs) { it.parsedUrl.shortcode }
                 newItems.forEach { msg ->
                     nextSeq += 1L
                     val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
@@ -177,6 +231,7 @@ object DmBaselineTracker {
 
         val updatedState = DmBaselineState(
             initialized = nextInit,
+            webInitialized = nextWebInit,
             sequence = nextSeq,
             seenRestIds = nextRest.toList().takeLast(MAX_REST_IDS),
             webDomTail = nextTail.takeLast(MAX_DOM_TAIL),
@@ -195,7 +250,7 @@ object DmBaselineTracker {
 
     /**
      * Finds the longest suffix of [previousTail] that matches a contiguous prefix of [currentStream],
-     * or if the sliding window moved completely past the tail, looks up the last occurrence alignment.
+     * or if the sliding window moved slightly, aligns on the last known occurrence.
      * Returns only elements strictly AFTER the aligned baseline.
      */
     internal fun <T> diffStreamAfterTail(
@@ -234,15 +289,14 @@ object DmBaselineTracker {
             }
         }
 
-        // Case 3: Disjoint (e.g. only newest bubbles loaded or >25 posts arrived since last scan)
+        // Case 3: Last known item alignment
         val lastKnown = previousTail.last()
         val lastIdx = currentCodes.lastIndexOf(lastKnown)
         return if (lastIdx >= 0) {
             currentStream.drop(lastIdx + 1)
         } else {
-            // Completely disjoint fresh messages (cap safety to prevent re-dumping huge unaligned threads)
-            val recentUnique = currentStream.takeLast(minOf(currentStream.size, 5))
-            recentUnique
+            // Disjoint unaligned window (never blindly re-dump lots of unverified history)
+            currentStream.takeLast(minOf(currentStream.size, 3))
         }
     }
 }

@@ -9,6 +9,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.Inet4Address
@@ -19,8 +21,8 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 /**
- * Lightweight embedded HTTP server so monitored hashtag RSS feeds are immediately accessible via live URL
- * (e.g. http://127.0.0.1:8765/rss/<tag>.xml and Wi-Fi LAN IP) in any RSS reader or browser.
+ * Lightweight embedded HTTP server serving both RSS XML feeds (/rss/<tag>.xml),
+ * live JSON API (/api/posts.json), and an interactive live HTML+CSS+JS web dashboard.
  */
 class LocalRssHttpServer(
     private val automationRepo: AutomationRepository,
@@ -111,20 +113,83 @@ class LocalRssHttpServer(
         }.getOrNull()
     }
 
+    private fun parseQueryParam(queryRaw: String, key: String): String {
+        if (queryRaw.isBlank()) return ""
+        return queryRaw.split("&")
+            .firstOrNull { it.startsWith("$key=") }
+            ?.substringAfter("=")
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            .orEmpty()
+    }
+
     private suspend fun handleClient(client: Socket) {
         client.use { socket ->
             socket.soTimeout = 5000
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
             val requestLine = reader.readLine()?.trim().orEmpty()
             if (requestLine.isBlank()) return
-            val pathRaw = requestLine.split(" ").getOrNull(1).orEmpty().substringBefore("?")
+            val fullTarget = requestLine.split(" ").getOrNull(1).orEmpty()
+            val pathRaw = fullTarget.substringBefore("?")
+            val queryRaw = fullTarget.substringAfter("?", "")
             val path = runCatching { URLDecoder.decode(pathRaw, "UTF-8") }.getOrDefault(pathRaw)
 
             val refreshCfg = automationRepo.getRssRefreshConfig()
             val allPosts = automationRepo.allHashtagPostsFlow.first()
             val ttlMinutes = (refreshCfg.intervalMillis() / 60_000L).toInt().coerceAtLeast(1)
+            val refreshSeconds = (refreshCfg.intervalMillis() / 1000L).toInt().coerceIn(5, 3600)
 
             val (contentType, bodyBytes) = when {
+                path.equals("/api/posts.json", ignoreCase = true) -> {
+                    val rawTagParam = parseQueryParam(queryRaw, "tag")
+                    val cleanTag = if (rawTagParam.equals("all", ignoreCase = true)) {
+                        ""
+                    } else {
+                        InstagramUrlParser.normalizeHashtag(rawTagParam)
+                    }
+                    val posts = if (cleanTag.isBlank()) {
+                        allPosts
+                    } else {
+                        automationRepo.getPostsForHashtag(cleanTag)
+                    }
+                    val sorted = posts.sortedWith(
+                        compareByDescending<HashtagPost> { it.discoveredAtMillis }
+                            .thenByDescending { it.takenAtUtc },
+                    )
+                    val availableTags = allPosts.map { it.tagName }.distinct().sorted()
+                    val payload = JSONObject().apply {
+                        put("updatedAtMillis", System.currentTimeMillis())
+                        put("refreshSeconds", refreshSeconds)
+                        put("refreshLabel", refreshCfg.formatFa())
+                        put("activeTag", cleanTag.ifBlank { "all" })
+                        put("tags", JSONArray(availableTags))
+                        put(
+                            "posts",
+                            JSONArray().apply {
+                                sorted.take(200).forEach { p ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("id", p.id)
+                                            put("tagName", p.tagName)
+                                            put("shortcode", p.shortcode)
+                                            put("postUrl", p.postUrl)
+                                            put("ownerUsername", p.ownerUsername)
+                                            put("ownerFullName", p.ownerFullName)
+                                            put("caption", p.caption)
+                                            put("thumbnailUrl", p.thumbnailUrl)
+                                            put("takenAtUtc", p.takenAtUtc)
+                                            put("likeCount", p.likeCount)
+                                            put("commentCount", p.commentCount)
+                                            put("discoveredAtMillis", p.discoveredAtMillis)
+                                            put("isNew", p.isNew)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                    }.toString()
+                    "application/json; charset=utf-8" to payload.toByteArray(Charsets.UTF_8)
+                }
+
                 path.startsWith("/rss/") && path.endsWith(".xml", ignoreCase = true) -> {
                     val rawName = path.removePrefix("/rss/").removeSuffix(".xml")
                     val filtered: List<HashtagPost>
@@ -153,7 +218,7 @@ class LocalRssHttpServer(
                         tagName = norm,
                         posts = filtered,
                         rssUrl = getFeedXmlUrl(norm),
-                        refreshSeconds = (refreshCfg.intervalMillis() / 1000L).toInt(),
+                        refreshSeconds = refreshSeconds,
                     )
                     "text/html; charset=utf-8" to html.toByteArray(Charsets.UTF_8)
                 }
@@ -163,7 +228,7 @@ class LocalRssHttpServer(
                         tagName = "",
                         posts = allPosts,
                         rssUrl = getFeedXmlUrl(null),
-                        refreshSeconds = (refreshCfg.intervalMillis() / 1000L).toInt(),
+                        refreshSeconds = refreshSeconds,
                     )
                     "text/html; charset=utf-8" to html.toByteArray(Charsets.UTF_8)
                 }

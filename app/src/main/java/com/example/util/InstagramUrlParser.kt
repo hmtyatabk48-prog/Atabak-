@@ -33,7 +33,7 @@ object InstagramUrlParser {
         "p", "reel", "reels", "tv", "share", "stories", "explore", "accounts", "direct", "about", "developer",
     )
     private val INLINE_POST_URL_REGEX =
-        Regex("https?://(?:www\\.|m\\.|l\\.)?(?:instagram\\.com|instagr\\.am)/(?:share/|\\?u=[^\\s]+|(?:[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?[^\\s]*)")
+        Regex("(?:https?://)?(?:www\\.|m\\.|l\\.)?(?:instagram\\.com|instagr\\.am)/(?:\\?u=[^\\s]+|(?:share/|reels/audio/|[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?[^\\s]*)")
 
     private fun stripBidiAndSpaces(raw: String): String {
         return raw.replace(Regex("[\\u200B\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]"), "").trim()
