@@ -139,6 +139,7 @@ object DmBaselineTracker {
         var nextTail = state.webDomTail
 
         val toEnqueue = mutableListOf<DmSharedPostMessage>()
+        val restEnqueuedCounts = mutableMapOf<String, Int>()
 
         val restMsgs = mutableListOf<DmSharedPostMessage>()
         val webDomPreMsgs = mutableListOf<DmSharedPostMessage>()
@@ -160,20 +161,26 @@ object DmBaselineTracker {
             nextRest.add(msg.dmItemId)
             if (isAlreadySeen) continue
 
-            val msgTsMillis = if (msg.timestampMicros > 1_000_000_000_000_000L) {
-                msg.timestampMicros / 1000L
-            } else {
-                msg.timestampMicros
+            val msgTsMillis = when {
+                msg.timestampMicros > 1_000_000_000_000_000_000L -> msg.timestampMicros / 1_000_000L
+                msg.timestampMicros > 1_000_000_000_000_000L -> msg.timestampMicros / 1000L
+                msg.timestampMicros in 1_000_000_000L..9_999_999_999L -> msg.timestampMicros * 1000L
+                else -> msg.timestampMicros
+            }
+            if (msgTsMillis <= 0L) {
+                // Untimestamped REST/GraphQL payloads must NEVER be enqueued
+                continue
             }
             if (effectiveApprovalCutoff > 0L) {
-                // Untimestamped or pre-approval items must NEVER be enqueued after verification
-                if (msgTsMillis <= 0L || msgTsMillis < effectiveApprovalCutoff) {
+                if (msgTsMillis < effectiveApprovalCutoff) {
                     continue
                 }
             } else if (!nextInit) {
                 continue
             }
             toEnqueue.add(msg)
+            val code = msg.parsedUrl.shortcode
+            restEnqueuedCounts[code] = (restEnqueuedCounts[code] ?: 0) + 1
         }
         if (restMsgs.isNotEmpty() || scanSucceededForThread) {
             nextInit = true
@@ -203,19 +210,25 @@ object DmBaselineTracker {
                 val newItems = diffStreamAfterTail(
                     previousTail = eligibleTail,
                     currentStream = sourceForDiff,
-                    allowDisjointEnqueue = approvalAnchorFound,
-                    disjointFallbackStream = webDomPostMsgs,
+                    allowDisjointEnqueue = false,
+                    disjointFallbackStream = emptyList(),
                     codeSelector = { it.parsedUrl.shortcode },
                 ).filter { !isPreApprovalTaggedItem(it.dmItemId) }
 
                 newItems.forEach { msg ->
-                    nextSeq += 1L
-                    val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
-                    toEnqueue.add(
-                        msg.copy(
-                            dmItemId = "webdm_${tid}_seq${nextSeq}_${msg.parsedUrl.shortcode}",
-                        ),
-                    )
+                    val code = msg.parsedUrl.shortcode
+                    val alreadyQueuedByRest = restEnqueuedCounts[code] ?: 0
+                    if (alreadyQueuedByRest > 0) {
+                        restEnqueuedCounts[code] = alreadyQueuedByRest - 1
+                    } else {
+                        nextSeq += 1L
+                        val tid = msg.threadId.ifBlank { partner.threadId.ifBlank { "web_${partner.username}" } }
+                        toEnqueue.add(
+                            msg.copy(
+                                dmItemId = "webdm_${tid}_seq${nextSeq}_${msg.parsedUrl.shortcode}",
+                            ),
+                        )
+                    }
                 }
                 nextWebInit = true
                 nextTail = allDomCodes.takeLast(MAX_DOM_TAIL)
@@ -269,8 +282,8 @@ object DmBaselineTracker {
     /**
      * Finds the longest suffix of [previousTail] that matches a contiguous prefix of [currentStream],
      * or aligns on the last known occurrence. Returns only elements strictly AFTER the aligned baseline.
-     * When [previousTail] is completely disjoint from [currentStream], historical posts are NEVER dumped
-     * unless [allowDisjointEnqueue] proves [disjointFallbackStream] lies strictly below the approval bubble.
+     * When [previousTail] is completely disjoint from [currentStream], returns empty so historical posts
+     * are NEVER dumped.
      */
     internal fun <T> diffStreamAfterTail(
         previousTail: List<String>,
@@ -319,7 +332,7 @@ object DmBaselineTracker {
             }
         }
 
-        // Disjoint window: re-anchor silently unless we have an explicit post-approval anchor split
+        // Disjoint window: re-anchor silently unless explicitly allowed
         return if (allowDisjointEnqueue) {
             disjointFallbackStream
         } else {

@@ -1488,8 +1488,18 @@ class WebViewInstagramBridge private constructor(
                         wv,
                         """
                         (function(){
-                            var scroller = document.querySelector('[role="grid"], [role="main"] div[style*="overflow"]');
-                            if (scroller) scroller.scrollTop = scroller.scrollHeight;
+                            var scrollers = document.querySelectorAll('[role="grid"], [role="log"], [role="main"] div');
+                            for (var sc = 0; sc < scrollers.length; sc++) {
+                                var el = scrollers[sc];
+                                if (el.scrollHeight > el.clientHeight + 20) {
+                                    var fd = (window.getComputedStyle(el).flexDirection || '').toLowerCase();
+                                    if (fd.indexOf('reverse') >= 0) {
+                                        el.scrollTop = 0;
+                                    } else {
+                                        el.scrollTop = el.scrollHeight;
+                                    }
+                                }
+                            }
                             return String(document.querySelectorAll('[role="row"], [role="gridcell"], a[href*="/p/"], a[href*="/reel/"]').length);
                         })();
                         """.trimIndent(),
@@ -1506,32 +1516,68 @@ class WebViewInstagramBridge private constructor(
                             var tid = m ? m[1] : '';
                             var preUrls = [];
                             var postUrls = [];
-                            var topRows = document.querySelectorAll('[role="row"]');
-                            var rows = topRows.length > 0 ? topRows : document.querySelectorAll('[role="gridcell"]');
-                            var confirmIdx = -1;
-                            if (rows.length > 0) {
-                                // Only the post-verification confirmation bubble proves pre/post separation in DOM
-                                for (var r = 0; r < rows.length; r++) {
-                                    var rt = (rows[r].innerText || '');
-                                    if (rt.indexOf('صفحه شما (@') >= 0 || rt.indexOf('از این پس هر پستی') >= 0) {
-                                        confirmIdx = r;
+
+                            // Locate the lowest (most recent) confirmation bubble by actual visual bounding rect
+                            var confirmBottom = -1;
+                            var mainRoot = document.querySelector('[role="main"]') || document.body;
+                            var textWalk = mainRoot ? mainRoot.querySelectorAll('div, span, p') : [];
+                            for (var cw = 0; cw < textWalk.length; cw++) {
+                                var ct = (textWalk[cw].innerText || '');
+                                if (ct.length > 0 && ct.length < 360 &&
+                                    (ct.indexOf('صفحه شما (@') >= 0 || ct.indexOf('از این پس هر پستی') >= 0)) {
+                                    var cr = textWalk[cw].getBoundingClientRect();
+                                    if (cr && (cr.height > 0 || cr.bottom > 0) && cr.bottom > confirmBottom) {
+                                        confirmBottom = cr.bottom;
                                     }
                                 }
-                                for (var r2 = 0; r2 < rows.length; r2++) {
-                                    var rowTxt = (rows[r2].innerText || '');
+                            }
+
+                            var topRows = document.querySelectorAll('[role="row"]');
+                            var rawRows = topRows.length > 0 ? topRows : document.querySelectorAll('[role="gridcell"]');
+                            var sortedRows = [];
+                            for (var ri = 0; ri < rawRows.length; ri++) {
+                                var rr = rawRows[ri].getBoundingClientRect();
+                                if (rr && (rr.height > 4 || rr.width > 20 || rr.top !== 0 || rr.bottom !== 0)) {
+                                    sortedRows.push({ el: rawRows[ri], top: rr.top, bottom: rr.bottom });
+                                }
+                            }
+                            // CRITICAL: Instagram Web renders chat with CSS column-reverse / virtualized translateY,
+                            // so DOM order can be inverted! Sorting by rect.top guarantees genuine oldest->newest order.
+                            sortedRows.sort(function(a, b) {
+                                if (a.top !== b.top) return a.top - b.top;
+                                return a.bottom - b.bottom;
+                            });
+
+                            var confirmIdx = -1;
+                            if (sortedRows.length > 0) {
+                                for (var r = 0; r < sortedRows.length; r++) {
+                                    var rt = (sortedRows[r].el.innerText || '');
+                                    if (rt.indexOf('صفحه شما (@') >= 0 || rt.indexOf('از این پس هر پستی') >= 0) {
+                                        confirmIdx = r;
+                                        if (sortedRows[r].bottom > confirmBottom) {
+                                            confirmBottom = sortedRows[r].bottom;
+                                        }
+                                    }
+                                }
+                                for (var r2 = 0; r2 < sortedRows.length; r2++) {
+                                    var rowObj = sortedRows[r2];
+                                    var rowTxt = (rowObj.el.innerText || '');
                                     // Never treat our own bot replies or system bubbles as partner-shared posts
                                     if (rowTxt.indexOf('✅ استخراج شد') >= 0 ||
                                         rowTxt.indexOf('صفحه شما (@') >= 0 ||
+                                        rowTxt.indexOf('از این پس هر پستی') >= 0 ||
                                         rowTxt.indexOf('کد اتصال هوشمند') >= 0) {
                                         continue;
                                     }
+                                    var isPreByVisual = (confirmIdx >= 0 && r2 <= confirmIdx) ||
+                                        (confirmBottom >= 0 && rowObj.top < (confirmBottom - 6));
                                     var rowSeen = {};
-                                    var rowAnchors = rows[r2].querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
+                                    var rowAnchors = rowObj.el.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
                                     for (var aIdx = 0; aIdx < rowAnchors.length; aIdx++) {
                                         var rh = rowAnchors[aIdx].href || rowAnchors[aIdx].getAttribute('href') || '';
                                         if (rh && !rowSeen[rh]) {
                                             rowSeen[rh] = true;
-                                            if (confirmIdx >= 0 && r2 <= confirmIdx) {
+                                            if (isPreByVisual) {
                                                 preUrls.push(rh);
                                             } else {
                                                 postUrls.push(rh);
@@ -1541,16 +1587,42 @@ class WebViewInstagramBridge private constructor(
                                 }
                             } else {
                                 var anchors = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"], a[href*="/tv/"], a[href*="/share/"], a[href*="l.instagram.com"], [href*="/p/"], [href*="/reel/"], [href*="/tv/"]');
-                                for (var i = 0; i < anchors.length; i++) {
-                                    var h = anchors[i].href || anchors[i].getAttribute('href') || '';
-                                    if (h) postUrls.push(h);
+                                var sortedAnchors = [];
+                                for (var ai = 0; ai < anchors.length; ai++) {
+                                    var anc = anchors[ai];
+                                    var h = anc.href || anc.getAttribute('href') || '';
+                                    if (!h) continue;
+                                    var bubble = anc.closest('[role="row"], [role="presentation"], div');
+                                    var bTxt = bubble ? (bubble.innerText || '') : '';
+                                    if (bTxt.indexOf('✅ استخراج شد') >= 0 ||
+                                        bTxt.indexOf('صفحه شما (@') >= 0 ||
+                                        bTxt.indexOf('کد اتصال هوشمند') >= 0) {
+                                        continue;
+                                    }
+                                    var ar = anc.getBoundingClientRect();
+                                    var topVal = ar ? ar.top : 0;
+                                    sortedAnchors.push({ href: h, top: topVal });
+                                }
+                                sortedAnchors.sort(function(a, b) { return a.top - b.top; });
+                                for (var i = 0; i < sortedAnchors.length; i++) {
+                                    if (confirmBottom >= 0 && sortedAnchors[i].top < (confirmBottom - 6)) {
+                                        preUrls.push(sortedAnchors[i].href);
+                                    } else {
+                                        postUrls.push(sortedAnchors[i].href);
+                                    }
                                 }
                             }
                             var msgs = [];
                             var seenMsg = {};
+                            var msgEls = [];
                             var nodes = document.querySelectorAll('[role="row"] [dir="auto"], [role="gridcell"] [dir="auto"], main [dir="auto"]');
                             for (var j = 0; j < nodes.length; j++) {
-                                var t = (nodes[j].innerText || '').trim();
+                                var nr = nodes[j].getBoundingClientRect();
+                                msgEls.push({ txt: (nodes[j].innerText || '').trim(), top: nr ? nr.top : j });
+                            }
+                            msgEls.sort(function(a, b) { return a.top - b.top; });
+                            for (var mj = 0; mj < msgEls.length; mj++) {
+                                var t = msgEls[mj].txt;
                                 if (t.length >= 2 && t.length <= 450 && !seenMsg[t]) {
                                     seenMsg[t] = true;
                                     msgs.push(t);
@@ -1566,8 +1638,8 @@ class WebViewInstagramBridge private constructor(
                             }
                             return JSON.stringify({
                                 threadId: tid,
-                                rowCount: rows.length,
-                                approvalAnchorFound: confirmIdx >= 0,
+                                rowCount: sortedRows.length,
+                                approvalAnchorFound: (confirmIdx >= 0 || confirmBottom >= 0),
                                 preUrls: preUrls,
                                 urls: postUrls,
                                 msgs: msgs.slice(-40),

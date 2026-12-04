@@ -267,4 +267,53 @@ class DmBaselineTrackerTest {
         assertEquals(1, appendedAfterReanchor.newPostsToEnqueue.size)
         assertEquals("BRAND_NEW", appendedAfterReanchor.newPostsToEnqueue[0].parsedUrl.shortcode)
     }
+
+    @Test
+    fun samePostInRestAndWebDomOnlyEnqueuesOnce() {
+        val verifiedAt = 1_700_000_500_000L
+        val verified = DmBaselineTracker.captureBaseline(
+            partner = basePartner(),
+            currentThreadPosts = listOf(
+                fakePost("OLD_1", "webdm_pre_th_1_pos0_OLD_1"),
+            ),
+            scanSucceededForThread = true,
+            verifiedAtMillis = verifiedAt,
+            webScanAttemptedForThread = true,
+        )
+
+        val newRest = fakePost(
+            shortcode = "FRESH_1",
+            dmItemId = "31234567890",
+            timestampMicros = (verifiedAt + 5_000L) * 1000L,
+        )
+        val newWeb = fakePost(
+            shortcode = "FRESH_1",
+            dmItemId = "webdm_th_1_pos1_FRESH_1",
+        )
+        val scan = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = verified,
+            currentThreadPosts = listOf(
+                fakePost("OLD_1", "webdm_pre_th_1_pos0_OLD_1"),
+                newWeb,
+                newRest,
+            ),
+            scanSucceededForThread = true,
+            approvalAnchorFound = true,
+        )
+        assertEquals(1, scan.newPostsToEnqueue.size)
+        assertEquals("FRESH_1", scan.newPostsToEnqueue[0].parsedUrl.shortcode)
+
+        // Next scan with same state queues nothing
+        val repeat = DmBaselineTracker.extractNewPostsForVerifiedPartner(
+            partner = scan.updatedPartner,
+            currentThreadPosts = listOf(
+                fakePost("OLD_1", "webdm_pre_th_1_pos0_OLD_1"),
+                newWeb,
+                newRest,
+            ),
+            scanSucceededForThread = true,
+            approvalAnchorFound = true,
+        )
+        assertTrue(repeat.newPostsToEnqueue.isEmpty())
+    }
 }

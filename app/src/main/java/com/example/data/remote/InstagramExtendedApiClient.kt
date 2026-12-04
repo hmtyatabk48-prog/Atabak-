@@ -1081,10 +1081,12 @@ class InstagramExtendedApiClient(
         coreClient.ensureNetworkTunnelReady()
         AppLogger.info("DM", "اسکن صندوق دایرکت و درخواست‌های پیام @${account.username}")
         val primaryUrls = listOf(
-            "https://i.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=15&persistentBadging=true&limit=20&is_prefetching=false",
+            "https://www.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=20&persistentBadging=true&limit=20&is_prefetching=false",
+            "https://i.instagram.com/api/v1/direct_v2/inbox/?visual_message_return_type=unseen&thread_message_limit=20&persistentBadging=true&limit=20&is_prefetching=false",
         )
         val pendingUrls = listOf(
-            "https://i.instagram.com/api/v1/direct_v2/pending_inbox/?visual_message_return_type=unseen&limit=20&thread_message_limit=15",
+            "https://www.instagram.com/api/v1/direct_v2/pending_inbox/?visual_message_return_type=unseen&limit=20&thread_message_limit=20",
+            "https://i.instagram.com/api/v1/direct_v2/pending_inbox/?visual_message_return_type=unseen&limit=20&thread_message_limit=20",
         )
         val diagnostics = mutableListOf<String>()
         val allThreads = mutableListOf<JSONObject>()
@@ -1107,19 +1109,24 @@ class InstagramExtendedApiClient(
             for (i in 0 until arr.length()) arr.optJSONObject(i)?.let(allThreads::add)
         }
 
-        // Direct fetch for known partner numeric thread IDs (gets up to 40 items instead of inbox's 15)
+        // Direct fetch for known partner numeric thread IDs (gets up to 40 items instead of inbox's 20)
         knownPartners
             .mapNotNull { it.threadId.takeIf { tid -> tid.isNotBlank() && !tid.startsWith("web_") && tid.all(Char::isDigit) } }
             .distinct()
             .take(8)
             .forEach { tid ->
-                val thJson = tryGetJson(
+                val threadUrls = listOf(
+                    "https://www.instagram.com/api/v1/direct_v2/threads/$tid/?limit=40&visual_message_limit=40",
                     "https://i.instagram.com/api/v1/direct_v2/threads/$tid/?limit=40&visual_message_limit=40",
-                    account,
-                    "DM",
-                    diagnostics,
                 )
-                thJson?.optJSONObject("thread")?.let(allThreads::add)
+                for (tUrl in threadUrls) {
+                    val thJson = tryGetJson(tUrl, account, "DM", diagnostics)
+                    val thObj = thJson?.optJSONObject("thread")
+                    if (thObj != null) {
+                        allThreads.add(thObj)
+                        break
+                    }
+                }
             }
 
         val textMap = mutableMapOf<String, MutableList<String>>()
@@ -1204,28 +1211,44 @@ class InstagramExtendedApiClient(
             for (uIdx in 0 until leftArr.length()) registerUser(leftArr.optJSONObject(uIdx))
             registerUser(thread.optJSONObject("inviter"))
 
-            val itemsArr = thread.optJSONArray("items") ?: JSONArray()
+            val itemsArr = thread.optJSONArray("items")
+                ?: thread.optJSONArray("thread_items")
+                ?: JSONArray()
             val texts = textMap.getOrPut(threadId) { mutableListOf() }
-            // Iterate oldest -> newest so chronological baseline ordering stays consistent
-            for (j in itemsArr.length() - 1 downTo 0) {
-                val item = itemsArr.optJSONObject(j) ?: continue
-                val itemId = optCleanString(item, "item_id").ifBlank { continue }
-                val senderId = optCleanString(item, "user_id")
+            data class ParsedThreadItem(val item: JSONObject, val itemId: String, val tsMillis: Long, val tsMicrosCanonical: Long)
+            val parsedItems = buildList {
+                for (j in 0 until itemsArr.length()) {
+                    val item = itemsArr.optJSONObject(j) ?: continue
+                    val itemId = optCleanString(item, "item_id")
+                        .ifBlank { optCleanString(item, "id") }
+                        .ifBlank { optCleanString(item, "offline_threading_id") }
+                    if (itemId.isBlank()) continue
+                    val rawTs = item.opt("timestamp")
+                        ?: item.opt("timestamp_ms")
+                        ?: item.opt("timestamp_in_ms")
+                        ?: item.opt("timestamp_micro")
+                        ?: item.opt("created_at_utc")
+                        ?: item.opt("created_at")
+                        ?: item.opt("creation_time")
+                        ?: item.opt("ts")
+                    val rawLong = when (rawTs) {
+                        is Number -> rawTs.toLong()
+                        is String -> rawTs.trim().toLongOrNull() ?: 0L
+                        else -> 0L
+                    }
+                    val tsMillis = when {
+                        rawLong > 1_000_000_000_000_000_000L -> rawLong / 1_000_000L
+                        rawLong > 1_000_000_000_000_000L -> rawLong / 1000L
+                        rawLong in 1_000_000_000L..9_999_999_999L -> rawLong * 1000L
+                        else -> rawLong
+                    }
+                    add(ParsedThreadItem(item, itemId, tsMillis, if (tsMillis > 0L) tsMillis * 1000L else 0L))
+                }
+            }.sortedBy { it.tsMillis }
+
+            for ((item, itemId, tsMillis, tsMicros) in parsedItems) {
+                val senderId = optCleanString(item, "user_id").ifBlank { optCleanString(item, "sender_id") }
                 val senderUsername = userMap[senderId].orEmpty()
-                val rawTs = item.opt("timestamp")
-                    ?: item.opt("timestamp_ms")
-                    ?: item.opt("created_at_utc")
-                    ?: item.opt("ts")
-                val tsMicros = when (rawTs) {
-                    is Number -> rawTs.toLong()
-                    is String -> rawTs.trim().toLongOrNull() ?: 0L
-                    else -> 0L
-                }
-                val tsMillis = when {
-                    tsMicros > 1_000_000_000_000_000L -> tsMicros / 1000L
-                    tsMicros in 1_000_000_000L..9_999_999_999L -> tsMicros * 1000L
-                    else -> tsMicros
-                }
 
                 val candidateTexts = listOfNotNull(
                     optCleanString(item, "text").takeIf { it.isNotBlank() },
